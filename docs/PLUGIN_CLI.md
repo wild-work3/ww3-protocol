@@ -136,13 +136,15 @@ x.exe images --data ./data --auth glm-308790 --prompt "把参考图1的人物放
 
 | 开关 | 适用命令 | 语义 |
 |---|---|---|
-| `--data <dir>` | 全部 | 插件数据目录（`auths/`、`logs/`、`stat/` 的父目录）。**core 永远传 `<core data>/plugins/<plugin_id>`**（W3-39：与安装树分离，卸载/回滚碰不到数据）。缺省：`$WW3_DATA` → exe 所在目录 |
+| `--data <dir>` | 全部 | 插件数据目录（`auths/`、`logs/`、`stats/` 的父目录）。**W3-58 起 core 给所有插件传同一个 `<安装根>/data`**（装配内共享，靠文件名前缀区分归属）；独立运行时仍可指向任意目录。缺省：`$WW3_DATA` → exe 所在目录 |
 | `--auth <name>` | 需要凭据的命令 | 凭据文件名**不含 `.json`**，即读 `<data>/auths/<name>.json`。例：`--auth workbuddyai-wb-uid-001` |
 | `--config <json>` | `call` 之外的便利命令 | 渠道配置 JSON（`base_url`/`api_key`/`region`/`proxy`/`timeout`…）。`--config @file` 从文件读。让 CLI 脱离 core 也能调插件 |
 | `--proxy <url>` | 同上 | 出站代理 |
 | `--base-url <url>` | 同上 | 上游基址覆盖（联调 / 自建反代 / mock） |
 | `--timeout <sec>` | 同上 | 上游整体超时（流式用 idle 看门狗，此值只约束非流式请求） |
-| `--help` | 全部 | 打印本命令帮助 |
+| `--trace` | 全部 | 调试开关：开启请求/响应落盘（W3-59）。任意位置可出现，自动传给子进程；见 §3.0.2 |
+| `--help` | 全部 | 打印**详细手册**（见下）；`-h` / `help` 等价，命令后追加即该命令手册 |
+| `--version` | 全部 | 打印插件身份（`id version｜kind=…｜IPC 协议 min-max`），值取自 `manifest` |
 
 开关取值优先级：**flag > `WW3_*` 环境变量 > 缺省**。`--data` 也接受 `WW3_DATA`，
 但 core 一律用 flag 传（显式优于隐式；子进程曾因漏传 `--data` 把凭据写到 cwd）。
@@ -150,6 +152,59 @@ x.exe images --data ./data --auth glm-308790 --prompt "把参考图1的人物放
 `call`/`stdio` 只有 `--data`：协议本体的一切业务参数都从 stdin 的 `params` 里来
 （`channel_config`、`account_uid` 等，见 `PLUGIN_PROTOCOL.md §5.2.1`）。
 **不要给 `call` 加业务开关**——那会让「CLI 能跑、core 不能跑」重新出现。
+
+### 3.0.1 `manifest` 不得产生任何副作用（W3-58 补充）
+
+`manifest` 是**纯元数据命令**：core 发现插件、gateway 安装对表都会跑它，而且**都不带 `--data`**。
+因此它在任何情况下都**不得创建数据目录、日志文件或锁**——否则日志会落到 exe 所在目录，
+把安装树（`plugins/<id>@<kind>/`）污染成「exe + logs/」。
+
+实现口径：只在 `call`/`stdio` 等真正需要数据的命令里初始化日志器；`manifest` 分支直接
+序列化内存里的 `Manifest()` 后退出。
+
+### 3.0.2 调试开关 `--trace` / `WW3_TRACE`（W3-59，契约）
+
+**契约只约定「透传」，不约定插件拿它做什么。**
+
+- 形态：环境变量 `WW3_TRACE=1`，或任意位置的 `--trace`（`cli.App.Parse` 统一识别并从参数里摘掉，
+  不进各命令的 FlagSet）。**默认关闭**。
+- **一次开启、全链透传**：`wild-work3 serve --trace` 会把 `WW3_TRACE=1` 写入环境，
+  core 再显式传给每个渠道/拦截器子进程。因此**插件一定能看到这个开关**。
+- **插件自己决定要不要多做点什么**：输出更多调试日志、把上游请求/响应落盘、
+  或者什么都不做，都合法。**我们不控制、也不必控制**——是否愿意暴露自己的内部细节是插件作者的选择。
+- 参考实现（非强制）：`main/protocol/cli/trace.go` 的 `cli.Tracer`，本项目 19 个渠道插件用它
+  落 `<data>/logs/trace@<组件名>@<YYYYMMDD>.jsonl`（一行一条 JSON，先 `json.Valid` 再原样写，
+  非 JSON 正文转义成字符串以保证一行一条）。
+- **不做脱敏**（W3-59 定案）：脱敏要靠反序列化+再序列化，在 30MiB 级请求体上是实打实的开销，
+  而这是排障时临时开启的本机工具。参考实现把头信息（含 `Authorization`）明文落盘。
+- 未采用 `cli.Tracer` 的插件**不做任何额外要求**，只需保证「认识并忽略它」即可。
+
+### 3.1 `--help` 手册的形状（W3-57）
+
+`--help` 是**给人读的手册**，不是「一行 usage」。`main/protocol/cli`
+的外壳会把已注册命令与开关**自动汇总**成以下小节；插件只需从自身 manifest 注册版本，无须手写手册：
+
+```
+<程序名> <命令> [开关…]        ← 用法
+命令：  <name>  <一句话>        ← * 标出缺省命令；程序名取 os.Args[0] 基名
+契约命令（PLUGIN_CLI §2）：…    ← 缺哪个直接写「缺少 call stdio …」
+开关：  --data  <说明>  (call stdio …)  ← 逐开关标出接受它的命令
+约定：  双短横线 / CLI>WW3_*>默认且不落盘 / 数据目录 / stdout 只出协议帧 / 退出码
+示例：  <程序名> chat --prompt <值>        ← 无默认值的开关至多自动展开三项；有默认值的开关不强塞进示例
+```
+
+硬要求（准入用例 `cli.help` / `cli.help.cmd` / `cli.version` / `cli.usage`）：
+
+- **一律走 stdout**，诊断与错误走 stderr——手册也应可管道消费。
+  旧外壳将全部 22 个组件的手册打到 stderr，现已修正。
+- `--help` / `-h` / `help` / `<cmd> --help` / `--version` 退出码 **0**（Unix 惯例：打印即成功）；
+  **用法错误（未知命令/未知开关）退出码 2**，与 `WEB_CLI_CONTRACT.md` 的 `usage_error=2` 对齐。
+- 程序名**必须等于实际 exe 名**（取 `os.Args[0]` 基名去扩展名）。不要把 ID 当程序名写死——
+  `chatglm-cli.exe --help` 曾自称 `glm2cli`，用户照着抄命令会全错。
+- 契约命令（`call`/`stdio`）的手册**必须说明业务参数来自 stdin invoke 帧的 `params`**，
+  否则读者会去猜 `call --prompt`。
+- `--version` 是**自报身份**，值取 `manifest` 的 id/version/kind/protocol，
+  用 `app.SetVersion` 或 `app.SetManifestVersion` 注册；未注册即缺契约。
 
 ### 3.1 思考档位（`--effort`，W3-32）
 
@@ -195,40 +250,31 @@ Anthropic 的 `thinking:{type,budget_tokens}` 是对象、Gemini 的 `thinkingCo
 
 实测命令集见 §7。
 
-## 5. 数据目录契约（W3-22 / W3-39）
+## 5. 数据目录契约（W3-58，取代 W3-22 / W3-39 的「一插件一根」）
 
-`<data>` 的形状是契约，**取值由 core 决定**：`<data> = <core --data>/plugins/<plugin_id>`。
-安装树 `<plugins>/<plugin_id>/<version>/` 里只有 exe + `manifest.json`，不放任何可变量——
-这样「升级/回滚只换二进制」「卸载可整**安装**目录删且不碰数据」「备份＝拷一份 core 数据目录」三条同时成立。卸载必须保留 `<core --data>/plugins/<plugin_id>`（尤其 `auths/`）、core 渠道配置和账号记录；重装同 ID 插件复用这些数据（见 §2.0.1）。
+> **W3-58 决议（`AGENTS.md §2-BG`）**：所有插件共享同一个数据根，安装树不再有 `manifest.json`。
+> 本节旧内容（`<data> = <core --data>/plugins/<plugin_id>` 与 `{auths,logs,stat}` 三子目录）**已失效**。
+
+集成运行时，**所有插件拿到同一个 `<data>` = `<安装根>/data`**（安装根 = `wild-work3.exe` 所在目录）：
 
 ```
-<data>/                      ← core 传 <core data>/plugins/<plugin_id>
-├─ auths/                    ← 凭据（文件名即凭据标识，见 §5.1）
-│   ├─ workbuddy-wb-uid-001.json
-│   └─ workbuddyai-wb-uid-001.json
-├─ logs/
-│   └─ <plugin_id>.log       ← 插件日志（每行带毫秒时间戳，写后即 fsync）
-└─ stat/                     ← 渠道自记统计（§6）
-    ├─ stats.jsonl           ← 逐条流水（append-only）
-    └─ daily.jsonl           ← 按日聚合的派生视图（可删，会自动重建）
+data/
+├─ config.json            ← 唯一配置文件（gateway/core/rules 三段，W3-35）
+├─ registry.json          ← 注册表持久化副本（core 写、gateway 读；仅用于展示）
+├─ auths/                 ← 凭据**平铺**（§5.1）；旧版 auths 目录直接复制即可用
+├─ stats/                 ← 统计平铺（§6）
+└─ logs/                  ← 日志平铺（§9）
 ```
 
-三个子目录名**是契约**，不得改名；`<data>` 下其余内容插件自定（如 cookie/profile 缓存）。
+归属边界：
+- **目录共享，但文件归属靠命名区分**：凭据靠 `<前缀>-<标识>.json`，统计靠 `@<渠道>@<日期>`，日志靠文件名前缀。
+- **插件之间仍不得互写对方文件**（W3-07 不变）；读对方文件同样不建议，core/gateway 可直接读。
+- 插件 `--data` 仍可由用户显式指定任意目录（**契约不变**）：集成环境取值由 core 决定，独立运行/自测时可指向别处。
+- 旧布局（`<core data>/plugins/<id>/{auths,logs,stat}`）**不再迁移**：检测到即报错要求清理（W3-58，未正式发版的简化）。
 
-归属边界（W3-39）：
-- **一插件一根**，以插件 ID 为界。插件之间不得互读对方的 `<data>`（W3-07）；ID 由插件商店
-  登记保证唯一（**以包内 `manifest.json` 的 `id` 为准**；老插件仓习惯用「仓库名去 `ww3-` 前缀与
-  `-ext`/`-hook`/`-cli` 后缀」派生，如 `ww3-workbuddy-ext` → `workbuddy`，但这只是命名建议，
-  不是派生契约：`ww3-chatgpt-cli` 的 id 是 `chatgpt`。不一致则 `store.Install` 拒装，见 `PLUGIN_REGISTRY.md` §1.3）。
-- **core / gateway 可直接读**这些目录（展示凭据、聚合统计、取日志），插件 ID 即归属前缀。
-- **数据文件的跨版本兼容性由插件自己保证**：`<data>` 里不掺版本号，升级换了 exe 仍读写同一批
-  文件，所以新增字段要能容错读取、废弃字段要能忽略。
-- 旧布局（可变量混在安装根 `<plugins>/<id>/{auths,logs,stat}`）由 core 在 `Discover()` 时自动
-  迁移（`runtime.preparePluginData`）：目标已存在同样子目录则**不覆盖**，只记一条待人工合并。
-
-- **日志**：`logs/<plugin_id>.log`。stdout 永远只走协议/正文，日志只能进文件和 stderr（§9 红线）。
-- **凭据**：只有 `auths/` 一处，不再有其他凭据目录（早期版本的 `<data>/creds/<plugin_id>/`
-  已废弃，见 §5.3 迁移）。
+- **日志**：`<data>/logs/`，文件名前缀由插件自觉（重名互相覆盖由插件自负）。**按日轮转是建议，不是契约**（§9）。
+  stdout 永远只走协议/正文，日志只能进文件和 stderr。
+- **凭据**：只有 `<data>/auths/` 一处，不再有 `<data>/creds/` 或按插件分目录的凭据区（§5.3）。
 
 ### 5.1 凭据文件（兼容旧版 `wild-work.exe`）
 
@@ -277,14 +323,25 @@ Anthropic 的 `thinking:{type,budget_tokens}` 是对象、Gemini 的 `thinkingCo
 | `expiresAt` 为 RFC3339 字符串 | Unix 秒数字（旧版格式） | 读兼容两种，写统一数字 |
 | account_uid = 插件侧 uid | account_uid = 凭据标识 | core 落库时一并迁移（RemoteUID） |
 
-## 6. 统计契约（W3-22）
+## 6. 统计契约（W3-58 修订：目录平铺，口径不变）
 
-插件在 `<data>/stat/` 记**渠道事实**，core 聚合后给面板用（「用量与流水」+「运行统计」）。
-对齐旧版两个面板需要的数据（`dev/cmd/wild-work/web/index.html:100-175`、
-`dev/internal/ledger/ledger.go`、`dev/internal/stats/stats.go:188 Snapshot`），
-渠道侧能知道、core 不知道的事实是：**上游真实缓存命中、积分包消耗、单次调用耗时/首字**。
+插件在 `<data>/stats/` 记**渠道事实**，core 聚合后给面板用。**目录平铺**（不再有 `stat/` 子目录、不再按日建目录），
+文件命名 =
+`<类型>@<渠道或插件>@<YYYYMMDD>.<ext>`。解析必须**两端定位、中间整段**：
+先认固定类型前缀，再从右剥掉 `@<8位日期>.<ext>`，剩下整段才是 ID（渠道 ID 允许 `-`/`_`，不能按分隔符切）。
 
-### 6.1 `stats.jsonl` 逐条流水
+| 文件 | 写入方 | 说明 |
+|---|---|---|
+| `usage@<渠道>@<日期>.jsonl` | core | 用量流水 |
+| `credit@<渠道>@<日期>.jsonl` | core | 积分流水 |
+| `fail@<日期>.jsonl` | core | 失败汇总（渠道在行内，允许空） |
+| `plugin@<插件>@<日期>.jsonl` | 插件 | 渠道自记事实流水（本节字段） |
+| `plugin-daily@<插件>@<日期>.json` | 插件 | 按日聚合的派生视图（可删可重建） |
+| `snapshot@credit.json` | core | 积分差分快照，**跨日状态、不带日期**，不参与保留窗口清理 |
+
+**两套口径并列、不得相加**（W3-40 不变）：core 记账是唯一对账账本，插件自记只是渠道事实。
+
+### 6.1 `plugin@<插件>@<日期>.jsonl` 逐条流水
 
 一行一条 `stat.Record`（见 `stat/stat.go`）：
 
@@ -308,7 +365,7 @@ Anthropic 的 `thinking:{type,budget_tokens}` 是对象、Gemini 的 `thinkingCo
 
 写入要求：**每条 `fsync`**（联调常强杀进程取证）；写失败静默（统计 fail-open，不影响对话）。
 
-### 6.2 `daily.jsonl` 派生聚合
+### 6.2 派生聚合 `plugin-daily@<插件>@<日期>.json`
 
 按 `(day, kind, channel, account, model)` 聚合：`requests`/`ok`/`errors`/`prompt_tokens`/
 `completion_tokens`/`total_tokens`/`cached_tokens`/`credits`/`avg_time_ms`。
@@ -362,13 +419,13 @@ core 侧新增 `GET /core/stats/channels?days=N` = 各插件 `stats.get` 的合�
 | 命令 `call` / `stdio` / `manifest` / `ping` | **契约** | 必须实现，语义固定 |
 | 命令 `systemone` / `images` | **契约（能力可选）** | §2.1；必须存在且语义固定，不支持时回 `not_supported`、退出码非 0 |
 | 命令 `models` / `chat` / `login` / `status` / `accounts` / `credits` / `checkin` | 自定义 | 推荐统一命名，可增删 |
-| 开关 `--data` / `--auth` / `--config` / `--proxy` / `--base-url` / `--timeout` / `--help` | **契约** | 必须实现且语义一致 |
+| 开关 `--data` / `--auth` / `--config` / `--proxy` / `--base-url` / `--timeout` / `--help` / `--version` | **契约** | 必须实现且语义一致（手册/版本均走 stdout、rc=0；见 §3.1） |
 | 开关 `--state` / `--questions` / `--n` / `--size` / `--ratio` / `--ref` / `--format` / `--out-dir` | **契约** | §2.1.1，只作用于 `systemone` / `images` |
 | 开关 `--region` / `--flow` / `--wait` / `--model` / `--prompt` / `--raw` / `--out` | 自定义 | 同名必须同义 |
-| `<data>/auths`、`<data>/logs`、`<data>/stat` | **契约** | 目录名与用途固定 |
+| `<data>/auths`、`<data>/logs`、`<data>/stats` | **契约** | 目录名与用途固定（W3-58：三处均在共享数据根下平铺） |
 | `<data>` 下其他目录 | 自定义 | 插件私有（cookie/profile 缓存等） |
 | `auths/*.json` 格式（嵌套形 + 扁平兼容 + `expiresAt` Unix 秒） | **契约** | 必须与旧版互读 |
-| `stat/stats.jsonl` 字段 | **契约** | 必须产出 `chat` 流水；其余 `kind` 可选 |
+| `stats/plugin@<id>@<YYYYMMDD>.jsonl` 字段 | **契约** | 必须产出 `chat` 流水；其余 `kind` 可选 |
 | 能力名（`models.list`、`auth.*`、`stats.get`…） | **契约** | 见 `PLUGIN_PROTOCOL.md` |
 | 模型命名空间前缀 | **契约** | `<channel>/<model>`，与 `auths/` 前缀一致 |
 | 通用请求归一化（developer→system / 出站脱敏 / `max_completion_tokens` 翻译 / tool 配对清理） | **不归插件**（W3-35） | 由 gateway 统一规则引擎执行，插件**不得再实现一遍**；见 §8.1 |
@@ -422,12 +479,14 @@ core 侧新增 `GET /core/stats/channels?days=N` = 各插件 `stats.get` 的合�
 
 1. `call` 能从 stdin 读一帧 invoke、写出事件 + result、进程退出（`echo '{"v":1,"id":"r1","op":"invoke","method":"ping"}' | x.exe call`）；
 2. `stdio` 能连发三个 invoke 且不串号；
-3. `x.exe --help` 列出命令与「开关用双短横线」提示；
+3. `x.exe --help` **在 stdout** 打出详细手册（用法/命令/契约命令/开关/约定/示例六节），
+   `x.exe <cmd> --help` 给出该命令的选项与说明，`x.exe --version` 打出 id/version/kind/协议，
+   非法命令退出码 **2**；
 4. `x.exe ping --config '{"base_url":"http://127.0.0.1:18080"}'` 全 ✓；
 5. `x.exe models --auth <标识>` 产出带命名空间前缀的模型 ID；
 6. `<data>/auths/<前缀>-<id>.json` 能被旧版 `Parse` 读出（嵌套形 + `expiresAt` 数字）；
-7. `<data>/logs/<plugin_id>.log` 有内容且**无明文 token**（`cli.RedactJSON`）；
-8. `<data>/stat/stats.jsonl` 每次对话追加一条 `kind=chat`，`credits`/缓存字段口径正确；
+7. `<data>/logs/` 下有本插件写出的日志文件且**无明文 token**（`cli.RedactJSON`）；文件名由插件自定，建议前缀带插件 ID；
+8. `<data>/stats/plugin@<id>@<YYYYMMDD>.jsonl` 每次对话追加一条 `kind=chat`，`credits`/缓存字段口径正确；
 9. 不传 `--data` 时数据落 exe 根目录（不是 cwd）。
 10. 不支持的可选能力：`x.exe systemone --state '' --questions '{"a":{"type":"noul","criteria":{"true":"x","false":"y"}}}'` 与 `x.exe images --prompt test` **命令存在**、stderr 给出 `not_supported` 可读消息、退出码非 0、不落盘不写成功流水；
 11. `x.exe images --prompt test --ref ./a.png --ref ./b.png` 后，`<data>/logs/*.log` 里**只有张数/字节数/mime，没有 base64 正文**（参考图内容属于用户私有数据，W3-07）；且两个 `--ref` 都能到达插件（验证多值开关未被后者覆盖前者）。

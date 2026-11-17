@@ -101,7 +101,32 @@ type ModelInfo struct {
 	// false = **假关**（关掉照样思考照样计费，gemini-ext 实测 195 token）或不可关；
 	// true = 确认可关。消费方据此把 "off" 解释成「请求了但可能无效」。
 	CanDisableThinking *bool `json:"can_disable_thinking,omitempty"`
+
+	// Pricing 模型倍率（W3-60 二轮对齐旧版费率页；随 models.list 目录一并上报）。
+	// nil = 上游目录无计价信息 → 面板显 unknown，绝不臆造。详见 Pricing。
+	Pricing *Pricing `json:"pricing,omitempty"`
 }
+
+// Pricing 模型倍率（旧版 dev provider.ModelPricing 的 ww3 形态，随目录逐模型上报）。
+// 语义与旧版一致：Rate 是**相对计价倍数**（多为「每次请求消耗的积分/倍率」，如
+// workbuddy 目录的 credits、lobsterai 的 multiplier），**不是 ¥/k 绝对单价**——
+// 那类字段是 InputPrice/OutputPrice（多数渠道上游根本不提供，保持 nil）。
+//
+// Explicit 沿用旧版 ModelPricing 的口径：上游目录**缺倍率字段**（如 workbuddy 的
+// auto 类模型根本没有 credits）时置 false，此时 Rate 无意义，消费方必须显 unknown、
+// 不得当「免费」；nil/true = 来自上游显式字段（零值兼容：老实现未设视为 true）。
+type Pricing struct {
+	Rate     float64 `json:"rate"`               // 倍率值；Explicit=false 时无意义
+	Note     string  `json:"note,omitempty"`     // 促销/标签文案（如「限时免费」，上游 badge 去色后的文本）
+	Color    string  `json:"color,omitempty"`    // 上游 badge 附带颜色（形如 "#FF0000"），无则空
+	Explicit *bool   `json:"explicit,omitempty"` // nil/true = 显式倍率；false = 缺字段，Rate 不可采信
+}
+
+// Priced 报告该倍率是否可采信（Explicit 为 nil 或 true）。
+func (p *Pricing) Priced() bool { return p != nil && (p.Explicit == nil || *p.Explicit) }
+
+// Free 报告上游是否明确标注免费（显式倍率且为 0）。
+func (p *Pricing) Free() bool { return p.Priced() && p.Rate == 0 }
 
 // CleanEfforts 规范化上游声明档位表：去空白、去重保序、丢空串；
 // 全部无效时返回 nil（「上游没给合法列表就不编档」）。
