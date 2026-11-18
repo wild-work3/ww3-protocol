@@ -40,6 +40,13 @@
 | `stdio` | ✅ | **协议本体**：stdin/stdout 上跑 JSONL RPC 循环直到 EOF。供自测/调试；core 对渠道插件不用它 | 仅 `--data` |
 | `manifest` | ✅ | 把 manifest.json 打到 stdout（`--out` 可写文件）；渠道插件可声明安装默认 `default_channels`（见下文） | `--out` |
 | `ping` | ✅ | 控制面逐项自检，结果打 stderr（`✓/✗ method`） | 见 §3 |
+| `serve` | 声明了 `ui` 时 ✅ | **独立回环 Web 服务**（UI 平台化）：绑定回环端口，向 stdout 写**一条** `serve-ready` 就绪帧后跑 HTTP，收到 SIGINT/SIGTERM 优雅退出。gateway 反代 `/ext/<id>/*` 到它 | `--data`、`--listen`（只允许 127.0.0.1，端口 0=自动分配） |
+
+`serve` 命令是「UI slot 平台化」的载体：只有 manifest 声明了 `ui` 字段的插件才需要实现；
+无 `ui` 的插件不必实现它，也不影响 `call/stdio/manifest/ping` 合格性。**就绪帧契约**（gateway
+据它得知实际端口，绝不能从日志猜）：stdout 第一条必须是
+`{"v":1,"op":"serve-ready","listen":"127.0.0.1:<port>"}`，其后 stdout 不再输出任何内容；
+`GET /healthz` 是纯本地无副作用探针，gateway 验活通过才发布路由。监听只允许 127.0.0.1。
 
 `call` 与 `stdio` 都调用**同一份 `plugin.Registry`**（方法表），差异只在收发循环：
 `call` 读一帧就退，`stdio` 循环。`call` **不支持持续 stdin**——一次进程只服务一次 invoke，

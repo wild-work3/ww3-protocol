@@ -82,9 +82,35 @@
   "capabilities": {
     "control": ["models.list","auth.begin","accounts.list","credits.get","config.get","config.set","rewards.claim"],
     "conversation": ["chat.generate"]
+  },
+  "ui": {                           // 可选：Web 面板入口（UI 平台化）
+    "main": [                       // 主面板标签（0~N）
+      {"id":"home", "title":"我的插件", "entry":"index.html"}
+    ],
+    "settings": [                   // 设置面板标签（0~N）
+      {"id":"options", "title":"插件设置", "entry":"settings.html"}
+    ]
   }
 }
 ```
+
+#### UI slot（`ui` 字段，UI 平台化）
+
+`ui` 可选；缺省（或 `main`/`settings` 均空）表示插件无自定义 Web 界面，gateway 不为其启动
+`serve` 进程、不挂 `/ext/<id>/*` 路由。声明至少一个 slot 的插件**必须实现 `serve` 命令**。
+
+- `main` / `settings` 各是 0~N 个 slot 数组；slot 的 `id` 在同一插件的同一位置唯一，
+  `title` 是纯文本标签（非 HTML），`entry` 是插件 HTTP 根下的**纯相对路径**（可含子目录，
+  如 `ui/index.html`），不带协议/前导 `/`/反斜杠/`?`/`#`/路径穿越段（`..`、`.`、空段）。
+- 宿主（gateway）为每个 slot 生成一个标签：主面板标签顺序为 core(4) → gateway(1) →
+  extensions（按插件 ID 字典序，同插件多 slot 保持声明序）；设置面板顺序为 gateway(1) →
+  core(1) → extensions。点击标签时，扩展 slot 的 iframe 地址为 `/ext/<id>/<entry>`。
+- **资源自包含**：页面内引用的 CSS/JS/font 等一律用**相对文档路径**（如 `index.html` 位于
+  `ui/` 下引用 `../assets/x.js`）。**禁止根绝对路径**（`/assets/x.js`）——gateway 反代会剥前缀，
+  根绝对路径会落到宿主而非插件，直连调试时能显示、集成后必出错。这是插件作者的责任，
+  core 无法从反代侧侦测或修复。公网 CDN 可用，但离线可用性由插件自行保证。
+- 插件页面可直接打开调试：`serve` 独立运行时，`http://127.0.0.1:<port>/<entry>` 应可浏览；
+  同一个 serve 进程承载该插件的全部 main/settings slot（及插件自有 HTTP 页面/API）。
 
 ### 3.1.1 渠道实例的两种来源（`default_channels` / `multi_channels`）
 

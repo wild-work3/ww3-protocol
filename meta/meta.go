@@ -21,6 +21,51 @@ type Manifest struct {
 	Icon          string `json:"icon,omitempty"`
 	Color         string `json:"color,omitempty"`
 	Description   string `json:"description,omitempty"`
+	// UI 声明本插件的 Web 面板入口（主面板 / 设置面板各 0～N 个 slot）。
+	// 缺省（nil）表示无自定义 UI，gateway 不为其启动 serve 进程、不挂 /ext/<id>/*。
+	UI *UI `json:"ui,omitempty"`
+}
+
+// UI 插件（或 core/gateway 等内建组件）向宿主注册的 Web 面板入口。
+//
+// 只有声明了至少一个 slot 的插件才需要实现 `serve` 命令；gateway 据此在
+// 主界面/设置界面生成标签，并用 iframe 嵌入 /ext/<id>/<entry>。
+// 资源必须自包含：页面内的 CSS/JS/font 一律用**相对文档路径**（../assets/x.js），
+// 禁止根绝对路径（/assets/x.js）——反代会剥前缀，根绝对路径会落到宿主而非插件。
+type UI struct {
+	Main     []Slot `json:"main,omitempty"`     // 主面板标签（0~N）
+	Settings []Slot `json:"settings,omitempty"` // 设置面板标签（0~N）
+}
+
+// HasAny 报告是否声明了任意 UI slot。
+func (u *UI) HasAny() bool {
+	return u != nil && (len(u.Main) > 0 || len(u.Settings) > 0)
+}
+
+// Slot 一个标签入口。ID 在同一插件的同一位置唯一；Title 是纯文本标签（非 HTML）；
+// Entry 是插件 HTTP 根下的**纯相对路径**（可含子目录，如 ui/index.html），不带协议/
+// 前导斜杠/反斜杠/query/片段/路径穿越段。宿主拼成 /ext/<id>/<entry>。
+type Slot struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Entry string `json:"entry"`
+}
+
+// ValidEntry 校验 entry 是否是合法相对路径：非空、无前导 "/"、无 "\\"、无 "?" "#"、
+// 无协议、无 ".." 或 "." 段、无空段（a//b）。
+func ValidEntry(e string) bool {
+	if e == "" || strings.HasPrefix(e, "/") {
+		return false
+	}
+	if strings.ContainsAny(e, "\\?#") || strings.Contains(e, "://") {
+		return false
+	}
+	for _, seg := range strings.Split(e, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // DefaultChannel 是插件自带的渠道实例模板。Config 仅含可公开的默认值，不含凭据。
