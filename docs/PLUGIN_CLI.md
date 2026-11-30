@@ -1,18 +1,30 @@
-# 渠道插件命令行契约（PLUGIN_CLI v1）
+# 插件命令行契约（PLUGIN_CLI v1）
 
 > 权威文档。对应决议 **W3-21（CLI 形态）/ W3-22（插件数据目录与统计）/ W3-30（标准可选能力命令）**。
-> 适用对象：所有渠道插件与拦截器插件。**目录/仓库/可执行文件的名字无固定定义，由开发者自己定**
-> （用户 m00634/m00642：不能假定插件后缀一定是 `-ext` / `-hook`）；本文与样例里用 `*-ext`（渠道）、
-> `*-hook`（拦截器，不带 `-ext`，W3-25）只是为了**一眼能看出分类**，属建议而非约束。
-> 真实身份以包内 `manifest.json` 的 `id` 为准。拦截器命令集不同（多 `hook.stream` 会话面方法，见 `docs/HOOK_PROTOCOL.md`）。
-> 相关文档：`PLUGIN_PROTOCOL.md`（RPC/IPC 契约）、`IPC_CHAT.md`（对话流式契约）、`AUTH_FLOW.md`（登录范式）。
+> 适用对象：所有插件。**目录/仓库/可执行文件的名字无固定定义，由开发者自己定**
+> （用户 m00634/m00642：不能假定插件后缀一定是 `-ext` / `-hook`）；本文与样例里用 `*-ext`（模型服务）、
+> `*-hook`（拦截器，不带 `-ext`）只是为了**一眼能看出它注册了哪些插槽**，属建议而非约束。
+> 真实身份以插件 `manifest` 命令自报的 `id` 与能力声明为准（W3-58 起安装树不再带 `manifest.json` 文件）。
+> 拦截器命令集不同（多 `hook.stream` 会话面方法，见 `HOOK_PROTOCOL.md`）。
+> 相关文档：`PLUGIN_PROTOCOL.md`（RPC/IPC 契约）、`IPC_CHAT.md`（对话流式契约）、`AUTH_FLOW.md`（登录范式）、
+> `WEB_CLI_CONTRACT.md`（网页 AI 逆向渠道的命令界面层）、`PLUGIN_TOOLS.md`（工具总线）。
+>
+> **需求来源**（W3-20/W3-21）：① 插件改成一请求一进程后，"怎么调它"必须极简且可预测；
+> ② 插件既要被程序调、又要被人手工排查，两条路径必须是同一份实现；
+> ③ 参数只由 core 与脚本传，不面向人类手打，所以不需要单字母简写这类便利。
+> **设计取舍**：宁可多敲几个字符（全名双短横线、命令用裸词）也不引入第二套语法——
+> 契约的价值在于"只有一种写法"，多一种写法就多一类 bug。
+>
+> **本文只写契约**（命令、开关、目录、字段、退出码）。参考实现里的类型名/函数名/文件布局
+> **都不是契约**，换语言、换目录结构都合法。
 
 ---
 
 ## 0. 一句话
 
 **`<plugin>.exe <command> --switch value`** —— 命令是裸名（无减号），开关一律双短横线，
-不接受位置参数。插件数据目录固定为 `<data>/{auths,logs,stat}`。
+不接受位置参数。插件数据根为 `--data`（集成运行时是 `<安装根>/data`），其下三个契约子目录是
+`auths/`（凭据）、`logs/`（日志）、`stats/`（统计，注意是 **stats** 不是 `stat`）。
 
 ---
 
@@ -20,55 +32,57 @@
 
 需求来源（W3-20/21）：
 
-1. **不能假定目标机器 65ms 能起一个进程** → 渠道插件全部 one-shot，每次调用一个新进程，
+1. **不能假定目标机器 65ms 能起一个进程** → 插件全部 one-shot，每次调用一个新进程，
    因此「怎么调」必须极简且可预测。
 2. **插件同时是核心的调用目标与人的调试工具** → 两条路径必须走同一份实现，
    不允许存在「CLI 专用捷径」（否则 CLI 跑通不代表协议跑通）。
 3. **参数只由 core 与脚本传，不面向人类手打** → 不要 `-h`/`-d` 这类单字母简写，
    不要 `-mode xxx` 这种二段式；多用 5 个字符换可读性与 grep 友好。
 
-所以：`--data`、`--auth` 这类开关**永远全名**；命令名**不带前导减号**
-（Go 标准 `flag` 只处理 `-x` 形式的开关，位置参数天然就是命令名）。
+所以：`--data`、`--auth` 这类开关**永远全名双短横线**；命令名**不带前导减号**
+（第一个位置参数就是命令名）。
 
 ---
 
-## 2. 命令契约（所有渠道插件必须实现）
+## 2. 命令契约（所有插件必须实现）
 
 | 命令 | 必需 | 语义 | 开关 |
 |---|---|---|---|
-| `call` | ✅ | **协议本体**：stdin 读**一帧** `invoke` → 写事件 + 一帧 `result` → 退出。core 的唯一调用方式 | 仅 `--data` |
-| `stdio` | ✅ | **协议本体**：stdin/stdout 上跑 JSONL RPC 循环直到 EOF。供自测/调试；core 对渠道插件不用它 | 仅 `--data` |
-| `manifest` | ✅ | 把 manifest.json 打到 stdout（`--out` 可写文件）；渠道插件可声明安装默认 `default_channels`（见下文） | `--out` |
+| `call` | ✅ | **协议本体，也是唯一运行形态**：stdin 读**一帧** `invoke` → 逐帧写事件 + 一帧 `result` → 退出。core 就是这样调用插件的 | 仅 `--data` |
+| `stdio` | ⛔ | **已删除（W3-65）**。早期是“常连 JSONL RPC 循环”，只用于自测/调试，且名字与 core 自己的 `ipc` 形态混淆；现只保留 `call`，需要连发多次就反复起 `call` | — |
+| `manifest` | ✅ | 把**自报元数据**（同一份 JSON 形状）打到 stdout（`--out` 可写文件）；渠道插件可声明安装默认 `default_channels`（见下文）。**只认 `--out`**：它是纯元数据命令，不读也不建数据目录（§3.0.1） | 仅 `--out` |
 | `ping` | ✅ | 控制面逐项自检，结果打 stderr（`✓/✗ method`） | 见 §3 |
 | `serve` | 声明了 `ui` 时 ✅ | **独立回环 Web 服务**（UI 平台化）：绑定回环端口，向 stdout 写**一条** `serve-ready` 就绪帧后跑 HTTP，收到 SIGINT/SIGTERM 优雅退出。gateway 反代 `/ext/<id>/*` 到它 | `--data`、`--listen`（只允许 127.0.0.1，端口 0=自动分配） |
 
 `serve` 命令是「UI slot 平台化」的载体：只有 manifest 声明了 `ui` 字段的插件才需要实现；
-无 `ui` 的插件不必实现它，也不影响 `call/stdio/manifest/ping` 合格性。**就绪帧契约**（gateway
+无 `ui` 的插件不必实现它，也不影响 `call/manifest/ping` 合格性。**就绪帧契约**（gateway
 据它得知实际端口，绝不能从日志猜）：stdout 第一条必须是
 `{"v":1,"op":"serve-ready","listen":"127.0.0.1:<port>"}`，其后 stdout 不再输出任何内容；
 `GET /healthz` 是纯本地无副作用探针，gateway 验活通过才发布路由。监听只允许 127.0.0.1。
 
-`call` 与 `stdio` 都调用**同一份 `plugin.Registry`**（方法表），差异只在收发循环：
-`call` 读一帧就退，`stdio` 循环。`call` **不支持持续 stdin**——一次进程只服务一次 invoke，
-这是进程回收语义的前提（W3-03 一请求一进程）。
+`call` 调用**唯一的那份方法表**。一次进程只服务一次 invoke、写完 result 即退出，
+这是进程回收语义的前提（W3-03 一请求一进程）。双向流方法（`hook.stream`）不需要常连：
+同一个 `call` 进程内先收事件、再回灌 push 帧即可，拦截器用的也是这个 `call`（W3-25/W3-49）。
 
-> 想「连续问同一个进程」请用 `stdio`（拦截器场景）或直接写脚本反复起 `call`（渠道场景）。
+> 想「连续问同一个进程」直接写脚本反复起 `call`——早期的 `stdio` 常连形态已删除（W3-65）：
+> 它只服务测试/调试，名字又与 core 自己的 `ipc` 运行形态撞车，留着只会让人以为“流式=stdio”。
 
 ### 2.0.1 `manifest` 的默认渠道声明
 
-`manifest` 输出与安装包中的 manifest 均可包含 `default_channels` 数组：
+`manifest` 输出的元数据可包含 `default_channels` 数组：
 
 ```json
-{"id":"custom-api","kind":"channel","default_channels":[{"id":"custom-api","name":"自定义模型"}]}
+{"id":"workbuddy","default_channels":[{"id":"workbuddy","name":"WorkBuddy 国内版"}]}
 ```
 
-每项 `id` 为渠道实例 ID（不是插件 ID/模型前缀），`name` 为显示名称，`config` 为初始配置对象（空配置经 Go `omitempty` 序列化可省略，等同 `{}`）；Go 类型对应 `meta.Manifest.DefaultChannels []meta.DefaultChannel{ID,Name,Config}`。一个插件可声明多条渠道实例，每条可有多个账号；省略/空数组不自动添加，hook 不声明。安装只新增缺失的默认渠道，不覆盖已有渠道配置、名称、启停状态或账号；升级/回滚同样不得重置。官方 `custom-api` 的空配置仅用于占位，缺 `base_url`、`api_key` 时不可使用；旧版自定义模型已有配置保留兜底，用户须填写并验证后再启用新占位。完整生命周期与兼容约束见 `PLUGIN_PROTOCOL.md §3.1.1`。
+每项 `id` 为渠道实例 ID（不是插件 ID，但**同时就是模型命名空间前缀**，W3-24/W3-44），`name` 为显示名称，`config` 为初始配置对象（可省略，省略等同 `{}`）。一个插件可声明多条渠道实例，每条可有多个账号；省略/空数组不自动添加，hook 不声明。安装只新增缺失的默认渠道，不覆盖已有渠道配置、名称、启停状态或账号；升级/回滚同样不得重置。**两种实例来源至少声明其一**（`default_channels` 或 `multi_channels`，后者见 `PLUGIN_PROTOCOL.md §3.1.1`）：官方 `custom-api` 走的是 `multi_channels: true`（实例由用户在面板「自定义模型」里自建），**不声明 `default_channels`**。`config` 只是初始值，不是密钥发放机制——缺 `base_url`/`api_key` 的实例只是待配置占位，需用户填完并测通后才可用。完整生命周期与兼容约束见 `PLUGIN_PROTOCOL.md §3.1.1`。
 
-卸载只删除安装树中的插件二进制与 manifest，**不删除** core 的渠道配置/账号记录或 `<data>/auths/` 凭据；缺插件期间渠道不可调用，重装同一插件 ID 即恢复旧渠道/账号/凭据，并补齐尚不存在的默认渠道。删除数据需用户显式操作，不能由 `manifest` 或卸载隐式完成。
+卸载只删除安装树中的插件二进制，**不删除** core 的渠道配置/账号记录或 `<data>/auths/` 凭据；缺插件期间渠道不可调用，重装同一插件 ID 即恢复旧渠道/账号/凭据，并补齐尚不存在的默认渠道。删除数据需用户显式操作，不能由 `manifest` 或卸载隐式完成。
 
 ## 2.1 标准可选能力命令（W3-30）
 
-除 §2 的四个必需命令，契约还固定两个**可选能力命令**。它们与 RPC 方法一一对应（参数/结果
+除 §2 的三个必需命令（`call` / `manifest` / `ping`；`serve` 仅当声明了 `ui` 时必需），
+契约还固定两个**可选能力命令**。它们与 RPC 方法一一对应（参数/结果
 形状见 `PLUGIN_PROTOCOL.md §5.8`），**命令名、开关名、背后的方法名一律不得改**；渠道不支持时
 按 §2.1.2 返回，不得自创命令名。
 
@@ -122,28 +136,31 @@ x.exe images --data ./data --auth glm-308790 --prompt "把参考图1的人物放
   --ref ./a.png --ref ./b.jpg --ref https://cdn.example.com/c.png --out-dir ./out
 ```
 
-> 实现注：多值开关由 `cli` 的 `Command.StrList(name, usage) *[]string` 承载
->（同名开关每出现一次 append 一个，保持顺序，**不做逗号切分**；一次不给 = 空切片非 nil）。
-> 已实现并同步到各独立仓的 `internal/protocol/cli/` 副本（W3-28），有单测 `flags_test.go`（多值累积 + 不切逗号 + 缺省空切片）。
+> 语义要求（不指定实现方式）：**同名开关每出现一次累积一个值、保持给出顺序、不做逗号切分**；
+> 一次都不给 = 空集合（不是 `null`）。这是 `--ref` 能被正确实现的前提。
 
 ### 2.1.2 不支持的姿势（渠道必须照做，不得 panic、不得静默成功）
 
 1. manifest `capabilities.control` **不声明**该能力 → core 的 `hasCap` 先行拦住，回可读提示
    「渠道 X 不支持生图」（W3-30，与现有 `checkin`/`refresh` 同一处理）；
 2. 方法**仍要注册**，被调到时返回 `kind=not_supported`、`scope=channel`，消息形如
-   `glm 渠道不支持结构化决策`（新增稳定错误码，`errkind.Rotatable("not_supported")=false`，
+   `glm 渠道不支持结构化决策`（新增稳定错误码 `not_supported`，其 `retryable` 恒为 false，
    core 不会因此换号或冷却）；未注册时框架默认回 `not_found`/`unknown method`，语义等价；
 3. 命令**仍要存在**（缺命令会让脚本先撞 `unknown command`，更难读）：执行后 stderr 打同一条不支持消息，
    **退出码非 0**，不落盘、不写成功流水。
 
-> 实现建议：`plugin` 提供 `Registry.HandleUnsupported(method, 中文名)` 一行注册兜底，
-> 插件不必自拼返回体。独立仓插件的 `internal/protocol/` 副本同步即可（W3-28）。
+> 实现建议：在插件用的契约骨架里提供一个「注册不支持兜底」的入口（一行注册即可），
+> 插件不必自己拼返回体。用 Go 的可以直接复用参考实现。
+
+> 工具总线（`manifest.tools[]`）**不**能声明便利命令：W3-67 起工具只有一种执行形态
+> （`method` 指向 `capabilities.control` 方法）。便利命令是**给人/脚本用的**，不是 agent 调用面。
+> 若某个便利命令确实该给 agent 用，就在插件里把它包成一个控制面方法（同一份实现，两个入口）。
 
 ## 3. 通用开关（契约）
 
 | 开关 | 适用命令 | 语义 |
 |---|---|---|
-| `--data <dir>` | 全部 | 插件数据目录（`auths/`、`logs/`、`stats/` 的父目录）。**W3-58 起 core 给所有插件传同一个 `<安装根>/data`**（装配内共享，靠文件名前缀区分归属）；独立运行时仍可指向任意目录。缺省：`$WW3_DATA` → exe 所在目录 |
+| `--data <dir>` | 除 `manifest` 外全部（§2） | 插件数据目录（`auths/`、`logs/`、`stats/` 的父目录）。**W3-58 起 core 给所有插件传同一个 `<安装根>/data`**（装配内共享，靠文件名前缀区分归属）；独立运行时仍可指向任意目录。缺省：`$WW3_DATA` → exe 所在目录。`manifest` 刻意**不认**它（传了应报未知开关并退 2）——否则插件在 exe 目录里拉出 `logs/` 污染安装树 |
 | `--auth <name>` | 需要凭据的命令 | 凭据文件名**不含 `.json`**，即读 `<data>/auths/<name>.json`。例：`--auth workbuddyai-wb-uid-001` |
 | `--config <json>` | `call` 之外的便利命令 | 渠道配置 JSON（`base_url`/`api_key`/`region`/`proxy`/`timeout`…）。`--config @file` 从文件读。让 CLI 脱离 core 也能调插件 |
 | `--proxy <url>` | 同上 | 出站代理 |
@@ -151,12 +168,12 @@ x.exe images --data ./data --auth glm-308790 --prompt "把参考图1的人物放
 | `--timeout <sec>` | 同上 | 上游整体超时（流式用 idle 看门狗，此值只约束非流式请求） |
 | `--trace` | 全部 | 调试开关：开启请求/响应落盘（W3-59）。任意位置可出现，自动传给子进程；见 §3.0.2 |
 | `--help` | 全部 | 打印**详细手册**（见下）；`-h` / `help` 等价，命令后追加即该命令手册 |
-| `--version` | 全部 | 打印插件身份（`id version｜kind=…｜IPC 协议 min-max`），值取自 `manifest` |
+| `--version` | 全部 | 打印插件身份（`id version｜IPC 协议 min-max`），值取自 `manifest` |
 
 开关取值优先级：**flag > `WW3_*` 环境变量 > 缺省**。`--data` 也接受 `WW3_DATA`，
 但 core 一律用 flag 传（显式优于隐式；子进程曾因漏传 `--data` 把凭据写到 cwd）。
 
-`call`/`stdio` 只有 `--data`：协议本体的一切业务参数都从 stdin 的 `params` 里来
+`call` 只有 `--data`：协议本体的一切业务参数都从 stdin 的 `params` 里来
 （`channel_config`、`account_uid` 等，见 `PLUGIN_PROTOCOL.md §5.2.1`）。
 **不要给 `call` 加业务开关**——那会让「CLI 能跑、core 不能跑」重新出现。
 
@@ -164,38 +181,37 @@ x.exe images --data ./data --auth glm-308790 --prompt "把参考图1的人物放
 
 `manifest` 是**纯元数据命令**：core 发现插件、gateway 安装对表都会跑它，而且**都不带 `--data`**。
 因此它在任何情况下都**不得创建数据目录、日志文件或锁**——否则日志会落到 exe 所在目录，
-把安装树（`plugins/<id>@<kind>/`）污染成「exe + logs/」。
+把安装树（`plugins/<id>/`）污染成「exe + logs/」。
 
-实现口径：只在 `call`/`stdio` 等真正需要数据的命令里初始化日志器；`manifest` 分支直接
+实现口径：只在 `call` 等真正需要数据的命令里初始化日志器；`manifest` 分支直接
 序列化内存里的 `Manifest()` 后退出。
 
 ### 3.0.2 调试开关 `--trace` / `WW3_TRACE`（W3-59，契约）
 
 **契约只约定「透传」，不约定插件拿它做什么。**
 
-- 形态：环境变量 `WW3_TRACE=1`，或任意位置的 `--trace`（`cli.App.Parse` 统一识别并从参数里摘掉，
-  不进各命令的 FlagSet）。**默认关闭**。
+- 形态：环境变量 `WW3_TRACE=1`，或任意位置的 `--trace`（由 CLI 外壳统一识别并从参数里摘掉，
+  不进各命令自己的开关集）。**默认关闭**。
 - **一次开启、全链透传**：`wild-work3 serve --trace` 会把 `WW3_TRACE=1` 写入环境，
   core 再显式传给每个渠道/拦截器子进程。因此**插件一定能看到这个开关**。
 - **插件自己决定要不要多做点什么**：输出更多调试日志、把上游请求/响应落盘、
   或者什么都不做，都合法。**我们不控制、也不必控制**——是否愿意暴露自己的内部细节是插件作者的选择。
-- 参考实现（非强制）：`main/protocol/cli/trace.go` 的 `cli.Tracer`，本项目 19 个渠道插件用它
-  落 `<data>/logs/trace@<组件名>@<YYYYMMDD>.jsonl`（一行一条 JSON，先 `json.Valid` 再原样写，
-  非 JSON 正文转义成字符串以保证一行一条）。
+- 参考实现（**非强制，契约不要求**）：本项目 19 个渠道插件把 trace 落到
+  `<data>/logs/trace@<组件名>@<YYYYMMDD>.jsonl`（一行一条 JSON；非 JSON 正文转义成字符串以保证一行一条）。
 - **不做脱敏**（W3-59 定案）：脱敏要靠反序列化+再序列化，在 30MiB 级请求体上是实打实的开销，
   而这是排障时临时开启的本机工具。参考实现把头信息（含 `Authorization`）明文落盘。
-- 未采用 `cli.Tracer` 的插件**不做任何额外要求**，只需保证「认识并忽略它」即可。
+- 不做 trace 落盘的插件**不做任何额外要求**，只需保证「认识并忽略它」即可。
 
 ### 3.1 `--help` 手册的形状（W3-57）
 
-`--help` 是**给人读的手册**，不是「一行 usage」。`main/protocol/cli`
-的外壳会把已注册命令与开关**自动汇总**成以下小节；插件只需从自身 manifest 注册版本，无须手写手册：
+`--help` 是**给人读的手册**，不是「一行 usage」。CLI 外壳会把已注册命令与开关**汇总**成以下小节；
+插件只需把自身 manifest 的身份（id/version/协议区间）注册进去，无须手写手册：
 
 ```
 <程序名> <命令> [开关…]        ← 用法
 命令：  <name>  <一句话>        ← * 标出缺省命令；程序名取 os.Args[0] 基名
-契约命令（PLUGIN_CLI §2）：…    ← 缺哪个直接写「缺少 call stdio …」
-开关：  --data  <说明>  (call stdio …)  ← 逐开关标出接受它的命令
+契约命令（PLUGIN_CLI §2）：…    ← 缺哪个直接写「缺少 call …」
+开关：  --data  <说明>  (call …)  ← 逐开关标出接受它的命令
 约定：  双短横线 / CLI>WW3_*>默认且不落盘 / 数据目录 / stdout 只出协议帧 / 退出码
 示例：  <程序名> chat --prompt <值>        ← 无默认值的开关至多自动展开三项；有默认值的开关不强塞进示例
 ```
@@ -208,12 +224,11 @@ x.exe images --data ./data --auth glm-308790 --prompt "把参考图1的人物放
   **用法错误（未知命令/未知开关）退出码 2**，与 `WEB_CLI_CONTRACT.md` 的 `usage_error=2` 对齐。
 - 程序名**必须等于实际 exe 名**（取 `os.Args[0]` 基名去扩展名）。不要把 ID 当程序名写死——
   `chatglm-cli.exe --help` 曾自称 `glm2cli`，用户照着抄命令会全错。
-- 契约命令（`call`/`stdio`）的手册**必须说明业务参数来自 stdin invoke 帧的 `params`**，
+- 契约命令（`call`）的手册**必须说明业务参数来自 stdin invoke 帧的 `params`**，
   否则读者会去猜 `call --prompt`。
-- `--version` 是**自报身份**，值取 `manifest` 的 id/version/kind/protocol，
-  用 `app.SetVersion` 或 `app.SetManifestVersion` 注册；未注册即缺契约。
+- `--version` 是**自报身份**，值取 `manifest` 的 id/version/protocol 三项；未提供即缺契约。
 
-### 3.1 思考档位（`--effort`，W3-32）
+### 3.2 思考档位（`--effort`，W3-32）
 
 便利命令需要暴露思考档位时，**开关名固定为 `--effort`**（不得叫 `--think` / `--reasoning` /
 `--thinking-budget`），值域分两层：
@@ -247,7 +262,7 @@ Anthropic 的 `thinking:{type,budget_tokens}` 是对象、Gemini 的 `thinkingCo
 
 ## 4. 插件自定义命令与开关
 
-除 §2 的四个命令外，插件可自行增加便利命令（`models`/`chat`/`login`/`status`/`accounts`/
+除 §2 的命令外，插件可自行增加便利命令（`models`/`chat`/`login`/`status`/`accounts`/
 `credits`/`checkin`…）。约束：
 
 1. 自定义命令**必须**是 `ping` 之类便利层，内部一律 spawn 自身 `call` 子进程走真实 IPC；
@@ -290,7 +305,7 @@ data/
 - 命名规则：`<渠道前缀>-<账号标识>`。渠道前缀与模型命名空间一致（`workbuddy` / `workbuddyai`
   / `qoder` / `traework`…）。**双区渠道靠前缀区分**——这正是旧版的做法
   （`auths/workbuddy-*.json` 与 `auths/workbuddyai-*.json` 并存，同一自然人两区 uid 相同也不冲突）。
-- 格式：**旧版嵌套形**（`dev/internal/auth/auth.go:241 saveAtomicLocked`）：
+- 格式：**旧版嵌套形**（与旧版 `wild-work.exe` 的 `auths/` 完全一致，可直接互换）：
   ```json
   {
     "auth": {
@@ -304,7 +319,7 @@ data/
   }
   ```
 - **读取**必须同时兼容**扁平形**（CPA 面板格式：顶层直接 `accessToken`/`refreshToken`/`expiresAt`/`uid`/`nickname`），
-  用「有无 `auth` 键」判别（`dev/internal/auth/auth.go:121 Parse`）。
+  用「有无 `auth` 键」判别。
 - **写入**必须写嵌套形（旧版回写时保持嵌套，便于两版共存互换）。
 - **`expiresAt` 是 Unix 秒（int64 数字），不是 RFC3339 字符串**——这是 ww3 早期实现
   与旧版不兼容的地方，已按旧版改正。缺该字段视为「未知过期」，不要臆造。
@@ -350,7 +365,7 @@ data/
 
 ### 6.1 `plugin@<插件>@<日期>.jsonl` 逐条流水
 
-一行一条 `stat.Record`（见 `stat/stat.go`）：
+一行一条记录，字段如下：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -400,20 +415,24 @@ core 侧新增 `GET /core/stats/channels?days=N` = 各插件 `stats.get` 的合�
 
 ## 7. 开关适用矩阵（实测，随插件演进更新）
 
-| 开关 | call | stdio | manifest | ping | models | chat | login | status | accounts | credits/checkin | systemone | images |
+| 开关 | call | ping | manifest | models | chat | login | status | accounts | credits/checkin | systemone | images | serve |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `--data` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `--auth` | — (走 params) | — | — | — | ✅ | ✅ | — | — | — | ✅ | ✅ | ✅ |
-| `--config` | — (走 params) | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `--base-url` | — | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `--proxy` | — | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `--timeout` | — | — | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✅ | ✅ |
+| `--data` | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `--trace` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `--help` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `--version` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `--listen` | — | — | — | — | — | — | — | — | — | — | — | ✅ |
 | `--out` | — | — | ✅ | — | — | — | — | — | — | — | — | — |
-| `--model` / `--prompt` / `--raw` | — | — | — | — | — | ✅ | — | — | — | — | ✅ | ✅ |
-| `--region` | — | — | — | ✓ | ✓ | ✓ | ✅ | ✅ | ✓ | ✓ | ✓ | ✓ |
+| `--auth` | — (走 params) | — | — | — | ✅ | ✅ | — | — | — | ✅ | ✅ | — |
+| `--config` | — (走 params) | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| `--base-url` | — | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| `--proxy` | — | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| `--timeout` | — | — | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✅ | ✅ | — |
+| `--model` / `--prompt` / `--raw` | — | — | — | — | — | ✅ | — | — | — | ✅ | ✅ | — |
+| `--region` | — | — | — | ✓ | ✓ | ✓ | ✅ | ✅ | ✓ | ✓ | ✓ | — |
 | `--flow` / `--wait` | — | — | — | — | — | — | ✅/✅ | ✅/— | — | — | — | — |
-| `--state` / `--questions` | — | — | — | — | — | — | — | — | — | — | ✅ | — |
-| `--n` / `--size` / `--ratio` / `--ref`（可重复） / `--format` / `--out-dir` | — | — | — | — | — | — | — | — | — | — | — | ✅ |
+| `--state` / `--questions` | — | — | — | — | — | — | — | — | — | ✅ | — | — |
+| `--n` / `--size` / `--ratio` / `--ref`（可重复） / `--format` / `--out-dir` | — | — | — | — | — | — | — | — | — | — | ✅ | — |
 
 ✅ = §3/§2.1 契约开关；✓ = 插件自定义但推荐统一；— = 不适用（给了会报「flag provided but not defined」）。
 
@@ -423,7 +442,7 @@ core 侧新增 `GET /core/stats/channels?days=N` = 各插件 `stats.get` 的合�
 
 | 类别 | 归属 | 说明 |
 |---|---|---|
-| 命令 `call` / `stdio` / `manifest` / `ping` | **契约** | 必须实现，语义固定 |
+| 命令 `call` / `manifest` / `ping` | **契约** | 必须实现，语义固定 |
 | 命令 `systemone` / `images` | **契约（能力可选）** | §2.1；必须存在且语义固定，不支持时回 `not_supported`、退出码非 0 |
 | 命令 `models` / `chat` / `login` / `status` / `accounts` / `credits` / `checkin` | 自定义 | 推荐统一命名，可增删 |
 | 开关 `--data` / `--auth` / `--config` / `--proxy` / `--base-url` / `--timeout` / `--help` / `--version` | **契约** | 必须实现且语义一致（手册/版本均走 stdout、rc=0；见 §3.1） |
@@ -441,7 +460,8 @@ core 侧新增 `GET /core/stats/channels?days=N` = 各插件 `stats.get` 的合�
 
 ### 8.1 渠道特有替换规则：用配置，不要写代码（W3-35）
 
-网关在入站已统一执行一份**默认规则集**（`main/rules/default_rules.json`，11 条）与用户的 `rules` 覆盖段：
+网关在入站已统一执行一份**内置默认规则集**（11 条：`developer→system` + 7 条出站脱敏 + 3 条指纹剥离）
+与用户在 `rules` 段的覆盖/追加/删除：
 
 - 无 `scope.channels` 的规则 → **Pass A**，在 gateway 路由前对统一 chat JSON 执行；
 - 带 `scope.channels` 的规则 → **Pass B**，在 core 确定候选渠道后、调用插件前执行（每次从 pristine 请求重建）。
@@ -477,7 +497,10 @@ core 侧新增 `GET /core/stats/channels?days=N` = 各插件 `stats.get` 的合�
 - **必须给 `anchor`**：正则字面前缀，命中不了直接跳过。不填会让每条规则对每个字符串跑一次正则，
   实测 10 条无 anchor 规则扫 4MiB base64 图片请求 **252ms**（带 anchor 3.35ms，差 75 倍）。
 - **`kind=jsonpath` 的路径是受限的**：只支持 `$.field` / `['field']` / `[N]` / `[*]`，**拒绝 `..` 与 filter 表达式**。
-- **规则不得读写 `channel_config` / `account_uid` / `extra`**（core 侧 `ruleOpaqueKeys` 会先摘掉）。
+- **规则不得读写 `channel_config` / `account_uid` / `extra`**（Pass B 按字段回写：core 执行规则前摘掉这三个、
+  只回写 `messages`/`tools`/`tool_choice`）。注意与拦截器 **不同**：hook 是**原样拿到完整请求**的，
+  受限的只有**回写**（见 `HOOK_PROTOCOL.md §4.2`）——规则引擎则是「一条正则改写文本」的批处理，
+  它不需要也不应该去碰渠道配置（那会让一个正则决定请求打到哪个上游）。
 - 渠道专属规则一律带 `scope.channels`，否则会作用到**所有**渠道。
 - 插件里剩下的只应是**方言结构投影**（Anthropic/Responses 报文结构、`systemInstruction`、
   首条必须为 system 等上游硬约束）——这些不是「通用归一化」，必须保留在插件里。
@@ -485,14 +508,15 @@ core 侧新增 `GET /core/stats/channels?days=N` = 各插件 `stats.get` 的合�
 ## 9. 校验清单（新增/改插件时逐条过）
 
 1. `call` 能从 stdin 读一帧 invoke、写出事件 + result、进程退出（`echo '{"v":1,"id":"r1","op":"invoke","method":"ping"}' | x.exe call`）；
-2. `stdio` 能连发三个 invoke 且不串号；
+2. 连续多次 `call` 各自拿到自己的结果，不串号；双向流方法（`hook.stream`）在 `call` 形态下
+   能先收事件、再回灌 push 帧（早期 `stdio` 常连形态已删，W3-65）；
 3. `x.exe --help` **在 stdout** 打出详细手册（用法/命令/契约命令/开关/约定/示例六节），
-   `x.exe <cmd> --help` 给出该命令的选项与说明，`x.exe --version` 打出 id/version/kind/协议，
+   `x.exe <cmd> --help` 给出该命令的选项与说明，`x.exe --version` 打出 `id version｜IPC 协议 min-max`，
    非法命令退出码 **2**；
 4. `x.exe ping --config '{"base_url":"http://127.0.0.1:18080"}'` 全 ✓；
 5. `x.exe models --auth <标识>` 产出带命名空间前缀的模型 ID；
 6. `<data>/auths/<前缀>-<id>.json` 能被旧版 `Parse` 读出（嵌套形 + `expiresAt` 数字）；
-7. `<data>/logs/` 下有本插件写出的日志文件且**无明文 token**（`cli.RedactJSON`）；文件名由插件自定，建议前缀带插件 ID；
+7. `<data>/logs/` 下有本插件写出的日志文件且**无明文 token**（凭据字段必须遮蔽）；文件名由插件自定，建议前缀带插件 ID；
 8. `<data>/stats/plugin@<id>@<YYYYMMDD>.jsonl` 每次对话追加一条 `kind=chat`，`credits`/缓存字段口径正确；
 9. 不传 `--data` 时数据落 exe 根目录（不是 cwd）。
 10. 不支持的可选能力：`x.exe systemone --state '' --questions '{"a":{"type":"noul","criteria":{"true":"x","false":"y"}}}'` 与 `x.exe images --prompt test` **命令存在**、stderr 给出 `not_supported` 可读消息、退出码非 0、不落盘不写成功流水；

@@ -1,9 +1,18 @@
 # 归一化对话流式 IPC 契约（IPC_CHAT）
 
 > 本契约定义 ww3 内部**对话数据面**的统一流式 IPC：`chat.generate` 的请求体、事件序列、错误分类与用量归一。
-> 结构参考 OpenAI Chat Completions（W3-13 #7），同一契约复用于 **ww3-gateway ↔ core ↔ 拦截器 ↔ 渠道 worker**（W3-13 #8）。
-> 权威来源 = 本文档（+未来的 JSON Schema/样例/契约测试）；不依赖任何语言 SDK。细节语义从旧版 dev 借实（见 §后「来源」）。
-> 进程生命周期、JSONL RPC 框架、控制面通用能力见 `PLUGIN_PROTOCOL.md`。两者共享同一底层 RPC。
+> 同一契约复用于 **gateway ↔ core ↔ 拦截器 ↔ 渠道 worker**（W3-13 #8），因此**只有一个形状要对接**。
+> 进程生命周期、JSONL RPC 框架、控制面通用能力见 `PLUGIN_PROTOCOL.md`。
+>
+> **需求来源**：① 旧版对外有三种协议（Chat/Responses/Anthropic）但内部只有一份 chat 结构，
+> 这套"内部最小超集"经生产验证可用；② 内部一律流式，才能让拦截器逐帧工作、让首字延迟不被聚合拖长；
+> ③ 用量/错误必须归一，否则跨渠道统计与冷却策略无处落地。
+> **设计取舍**：结构**参考 OpenAI Chat Completions** 便于双向转换，但**内部传输不是 SSE**
+> （SSE 是对外序列化）；**不支持渠道原生非流式**——上游只会非流式就转成"单块流式"，
+> 下游要非流式就在 gateway 聚合，永远不在中间层假装非流式。
+>
+> **本文只写契约**（字段、事件序、错误码、用量口径）。错误 kind 的枚举沿用旧版单进程 daemon
+> 已验证的一套，是为了让冷却/换号语义可直接迁移，而不是在描述某个实现。
 
 ---
 
@@ -40,25 +49,25 @@
 | 推理强度 | 混合 | - | 私有透传字段 `reasoning_effort`/`thinking`（沿旧版 `chatRequest`「map 透传」），拦截器只读不改结构 |
 | 扩展字段 | obj | - | 客户端协议来源等，向前兼容容器 |
 
-> 复用旧版 `type chatRequest = map[string]any`（旧版 dev 仓 `internal/gateway/gateway.go:161-164`）的「map 透传私有字段」设计：统一结构是**最小超集**，不拦截上游私有字段。
+> 设计沿旧版「`map[string]any` 透传私有字段」的思路（那条设计来自单进程时代的网关）：统一结构是**最小超集**，不拦截上游私有字段。
 
 ### 2.0 请求改写规则（W3-35）
 
 到达插件之前，请求已经过**两阶段规则改写**，因此插件**不应该**再实现通用归一化（`developer→system`、
 出站脱敏、`max_completion_tokens` 翻译、tool 配对清理）：
 
-- **Pass A（gateway，路由前）**：`chat.NormalizeBody` → 图片瘦身 → 无 `scope.channels` 的规则。
+- **Pass A（gateway，路由前）**：入站归一化 → 图片瘦身 → 无 `scope.channels` 的规则。
   三协议（Chat/Responses/Anthropic）在 gateway 内已收敛为统一 chat JSON，故一处覆盖全部。
 - **Pass B（core，确定候选渠道后）**：带 `scope.channels` 的规则，**每个候选从 pristine 请求重建**
   （fallback 到渠道 B 时不得累积 A 的改写）。core 在规则生效前摘掉 `channel_config`/`account_uid`/`extra`，
   只回写 `messages`/`tools`/`tool_choice`——规则不得读写渠道配置（含凭据/基址）与调度字段。
 
-规则权威是统一配置 `<data>/config.json` 的 `rules` 段（默认集内嵌 `main/rules/default_rules.json`）。
+规则权威是统一配置 `<data>/config.json` 的 `rules` 段（带一份内置默认集，按规则 ID 覆盖/删除）。
 **插件只需处理方言结构投影**（Anthropic/Responses 报文结构、`systemInstruction`、首条必须为 system 等上游硬约束）；
 某渠道若有特殊替换需求，写 channel-scoped 规则配置即可（见 `docs/PLUGIN_CLI.md` §8.1）。
 
 ### 2.1 模型命名
-沿用旧版模型命名空间（旧版 dev 仓 `internal/provider/provider.go:140-186`）：
+沿用旧版模型命名空间约定：
 - `PublicModelID`：客户端可见模型名（可能带 `channel/` 前缀）。
 - `SplitModelID` / `UpstreamModelOf` / `CanonicalModelID`：解析出渠道 + 上游模型名。
 - 请求 `model` 一律为 PublicModelID；渠道 worker 用 `UpstreamModelOf` 换取上游模型名。**core 负责路由与模型名解析，渠道不复写。**
@@ -75,17 +84,17 @@
 | `reasoning.delta` | `content`(str) | 推理/思考增量（可选，凡上游给 reasoning 才发） |
 | `tool_call.delta` | `index`(int), `id`/`name`/`arguments_fragment`(str) | 工具调用增量：**首片带 id/type/name，后续只带 arguments 片段**；按 `index` 合并（3.2） |
 | `finish_reason` | `reason`(str) | `stop`/`length`/`tool_calls`/`content_filter`…；**截断不得补 `[DONE]` 伪装正常收尾（R36）** |
-| `async.complete` | `request_id` | 同步穿行辅助：见 PLUGIN_PROTOCOL（保留） |
+| `async.complete` | `request_id` | **预留未定义**（保留位）：当前无任何实现产生或消费它；不要在插件里发，收到就忽略。将来若启用会补进本文与 schema |
 | `usage` | 见 §5 | 用量事件（可多帧，末帧为准或逐帧更新） |
 | `error` | 见 §4 | 终止事件（之一） |
 | `completed` | `request_id`, `finish_reason` | 终止事件（之一）：正常结束 |
 | `incomplete` | `request_id`, `cause` | 终止事件（之一）：被截断/取消/超时等非错误中断 |
 
-### 3.1 正文 latch（借旧版规约，`sse.go:78-91`）
+### 3.1 正文 latch
 - `content` 用「已取到正文」互斥 latch：一旦任一帧含非空 content，后续空 content 帧不再追加；**空串不占 latch 名额**（OpenAI 风格 role-only 首帧/整条空 message 帧是常态）。
 - 一个请求只能以**一个**终止事件收尾。
 
-### 3.2 工具调用合并（借旧版 `sse.go:92+`、`toolCallAccumulator`）
+### 3.2 工具调用合并
 - `tool_call.delta` 按 `index` 累积合并到局部表（OpenAI 规范帧带 index 标记分片归属）。
 - `index` 缺失的兼容：按顺序推入新条目。
 - **非流式消息整条下发**：若上游以完整 `message` 帧给工具调用（非 delta），合并逻辑与 delta 分支**同构**（首并 id/name，后续并入 arguments）。
@@ -108,8 +117,8 @@
 | `retryable` | 是否可换号/换上游重试 |
 | `retry_after_ms` | 上游建议重试间隔（如排队帧 Retry-After），可空 |
 
-### 4.1 `kind` 全集（借旧版 `provider.ErrKind`，`provider.go:178-275`）
-沿用旧版枚举，保证 core 冷却/换号/降级语义可迁移：
+### 4.1 `kind` 全集
+枚举沿用旧版（单进程 daemon 时代已稳定运行的一套），保证 core 冷却/换号/降级语义可迁移：
 
 | kind | 含义 | retryable(=Rotatable) | scope 建议 |
 |---|---|---|---|
@@ -130,7 +139,7 @@
 | `queued` | 模型排队（qodercn 10605 isQueued）→ 换号可能命中不同队列 | ✓ | model |
 | `reasoning_loop` | **拦截器主动终止**（思考链死循环，W3-25）→ 换号只会重跑同一死循环 | ✗ | model |
 
-> 额外分类：`conn`（连接失败）、`auth`（认证失败）、`idle_timeout`（空闲看门狗）、`cancel`（客户端取消）、`truncated`（截断）可作为扩展 kind，但**必须映射到上述画布或明确标注为非 Rotatable**，避免 core 误判。旧版另含 `IsIdleTimeout`(`context.Canceled`/`DeadlineExceeded`/`net.ErrClosed` 形态识别，`stream.go:129`)、`TruncationCause`（压平截断原始原因）——迁移时归入 `cause` 字段。
+> 额外分类：`conn`（连接失败）、`auth`（认证失败）、`idle_timeout`（空闲看门狗）、`cancel`（客户端取消）、`truncated`（截断）可作为扩展 kind，但**必须映射到上述画布或明确标注为非 Rotatable**，避免 core 误判。实现侧要注意：空闲超时可能以"取消/超时/连接被关"等多种形态出现，识别后必须归到 `idle_timeout` 而不是笼统的 `cancel`；截断的原始原因归入 `cause` 字段，不要丢。
 
 ---
 
@@ -145,7 +154,7 @@
 - **字段缺失/`null` = 上游未提供，不等于 0**；显式 `0` 仍是有效实报。core 按字段合并多帧 usage，在成功收口时只发一帧 finalized usage。
 - token 三个维度分别带 `prompt|completion|total_reported` 与 `prompt|completion|total_estimated`；同一维度二者互斥。上游未报时 core 以归一化输入和实际输出文本粗估，`total` 未报时用最终 prompt+completion 推导。粗估只用于统一统计，不代表模型 tokenizer 的精确计费结果。
 - `cached_reported`/`write_reported` 布尔标记「上游是否真的报告」，防把「未报」当成「0 命中」；缓存 token 不做估算。
-- 缓存计量借旧版 `ExtractUsageCache`（`provider/usage.go:158-205`）的多形态识别：`prompt_cache_hit_tokens`(workbuddy) / `cache_read_input_tokens`(traework) / `prompt_tokens_details.cached_tokens`(Qoder 系/cline/oczen/monkeycode) / `cache_creation_input_tokens`(Anthropic 写入) / `prompt_tokens_details.cache_write_tokens`。
+- 缓存计量沿用旧版已验证的**多形态识别**（各上游字段名不同，逐个试，认到即止）：`prompt_cache_hit_tokens`(workbuddy) / `cache_read_input_tokens`(traework) / `prompt_tokens_details.cached_tokens`(Qoder 系/cline/oczen/monkeycode) / `cache_creation_input_tokens`(Anthropic 写入) / `prompt_tokens_details.cache_write_tokens`。
 - Anthropic 互斥缓存语义：`input_tokens = prompt − cached − write`。core 记录耗时/首 token/吞吐，供降级与 Dashboard。
 
 ---
@@ -165,12 +174,12 @@
 
 契约同时是：
 - 协议文档（本文档）；
-- JSON Schema（或等价定义，待补充）；
+- JSON Schema（`protocol/schema/*.json`）；
 - **标准事件样例**（含一条完整 `chat.generate` 的文本+工具调用+用量+正常结束）；
 - 错误场景测试（每种 `kind` 至少一条，含 Rotatable 分类判定）；
 - 跨语言契约测试（gateway/core/拦截器/渠道各以声明语言实现，同一套契约测试验证兼容性）。
 
-> **JSON Schema 与契约测试骨架位置**：`protocol/schema/`（request.chat.generate.json / event.chat.stream.json / event.utils.json）与 `protocol/test/`（samples/ + node/run.js + python/run.py，各字段语义见 schema 内中文注释）。
+> **JSON Schema 与契约测试骨架位置**：`protocol/schema/`（`request.chat.generate.json` / `event.chat.stream.json` / `event.utils.json`）与 `protocol/test/`（`samples/` + `node/` + `python/`，各字段语义见 schema 内中文注释）。
 
 任何改 kind/字段/事件序 = 协议版本演进，须多仓同步并走 W3-12 版本协商，不得破坏已发布插件。
 

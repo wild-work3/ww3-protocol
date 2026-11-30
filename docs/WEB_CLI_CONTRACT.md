@@ -1,25 +1,34 @@
 # 网页 AI 逆向渠道 CLI 的命令界面契约
 
 > 状态：**已冻结 v1**（2026-10-27）。依据两个已落地的完整案例反推共性：
-> `chatglm2api/chatglm-cli`（智谱清言）与 `ww3/chatgpt-cli`（ChatGPT）。
+> `chatglm-cli`（智谱清言）与 `chatgpt-cli`（ChatGPT）。
 > 本文是**命令界面层**的契约，与 `PLUGIN_CLI.md`（进程/开关/数据目录）和
-> `PLUGIN_PROTOCOL.md`（RPC 方法/能力）并列，不重复它们的内容。
+> `PLUGIN_PROTOCOL.md`（RPC 方法/能力）并列，不重复它们的内容——三层是逐层收窄的关系：
+> 进程形态 → RPC 契约 → 命令界面。
 >
 > 适用范围：**「网页版 AI 服务 → ww3 渠道插件」**这一类。判定特征是
 > ① 上游是浏览器私有接口而非公开 API；② 需要浏览器指纹/对抗算法；
 > ③ 有会话概念但无标准 API。API Key 型渠道（`custom-api-ext`）不需要这么重的外壳。
+>
+> **需求来源**：这类渠道同时有两种使用者——ww3 core（要协议）和人/脚本（要能直接跑）。
+> 若各写一套，必然分叉成"CLI 能跑、插件不能跑"；因此冻结"便利命令必须 spawn 自身 `call`"这条。
+> **设计取舍**：只在**外壳行为**上冻结（命令命名/开关形状/事件模型/退出码/数据目录/日志纪律），
+> **不冻结**渠道内核怎么实现，也**不追求**两个案例的命令集完全一致——上游能力本来就不同。
+> 差异只允许两种：上游能力差异（合法，写进 `schema.gaps`/`quirks`）；外壳行为差异（非法）。
+>
+> **本文只写契约**。参考实现的目录布局、语言、类型名都不是契约；Go 的例子只是本项目现状。
 
 ---
 
 ## 0. 一句话
 
-**一个可执行文件，既是 ww3 渠道插件（`call`/`stdio` 走 JSONL IPC），又是人能直接用的
+**一个可执行文件，既是 ww3 渠道插件（`call` 走 JSONL IPC），又是人能直接用的
 CLI（`chat`/`images`/`conv-*` 走 stdout JSONL 事件）。两者共用同一套内核与同一套方法表，
 CLI 模式**必须 spawn 自身子进程走真实 IPC**，不允许「CLI 专用捷径」。**
 
 ```
                  ┌─────────────────────────────────────────┐
-   ww3 core ────►│ call / stdio   （协议本体，stdin JSONL） │
+   ww3 core ────►│ call          （协议本体，stdin JSONL） │
                  │                                          │
    人类/脚本 ───►│ chat / images / conv-*  （便利层）        │
                  │        └─ spawn 自身 `call` ─────────────┘│
@@ -32,22 +41,16 @@ CLI 模式**必须 spawn 自身子进程走真实 IPC**，不允许「CLI 专用
 
 | 层 | 内容 | 是否可自由发挥 |
 |---|---|---|
-| **契约层** | `call`/`stdio`/`manifest`/`ping`（必需）+ `systemone`/`images`（可选但命令必须存在） | ❌ 冻结 |
+| **契约层** | `call`/`manifest`/`ping`（必需）+ `systemone`/`images`（可选但命令必须存在） | ❌ 冻结 |
 | **外壳层** | 命令解析、开关、事件编码、退出码、数据目录、日志、凭据存储 | ❌ 冻结（照抄） |
 | **便利层** | `chat`/`conv-*`/`user`/`models`/… 以及渠道专属命令 | ✅ 允许差异，但命名与开关形状要一致 |
 
-**两个案例的代码结构完全同构**：
+**两个案例的分层思路相同**（这是**参考布局，不是契约**——语言/目录随意）：
+「入口 → 契约外壳 → 与 ww3 契约的桥接 → 渠道内核」四层，其中只有前两层的行为被本文冻结，
+渠道内核怎么写完全自由。
 
-```
-cmd/<name>/main.go          ← 只有 17~20 行，调 cli.Main(os.Args[1:])
-internal/protocol/          ← 从契约仓复制（或直接 `go get`；W3-53）
-internal/cli/               ← 外壳层：cli.go/register.go/cmd_*.go/helpers.go
-internal/channel/           ← 桥接层：把 ww3 契约映射到内核（manifest/registry/ops）
-internal/<渠道包>/          ← 内核：transport/cred/sentinel/sse/chat/upload/conv/account
-```
-
-> `internal/protocol/` 必须**复制**而非依赖模块。两个案例各有一份 3728 行的副本，
-> 靠 `protocol/test` 的跨语言契约测试兜住漂移——这是 W3-28 的明确取舍。
+> 若用 Go：可以复制契约仓的参考实现，也可以 `go get github.com/wild-work3/ww3-protocol`。
+> 复制出来的多份实现在于「各自可独立演进」，漂移由 `protocol/test` 的跨语言契约测试兜住（W3-28 的取舍）。
 
 ---
 
@@ -67,17 +70,19 @@ internal/<渠道包>/          ← 内核：transport/cred/sentinel/sse/chat/upl
 
 ### 2.2 命令全集
 
-**① 契约必需（4）**——`PLUGIN_CLI.md §2`
+**① 契约必需（3）**——`PLUGIN_CLI.md §2`
 
 | 命令 | 语义 | 允许的开关 |
 |---|---|---|
 | `call` | stdin 读**一条** invoke → 事件 + 一条 result → 退出 | **只有 `--data`** |
-| `stdio` | JSONL RPC 循环直到 EOF（自测/调试） | **只有 `--data`** |
 | `manifest` | 打印 manifest JSON（`--out` 落文件，否则 stdout） | `--data`/`--out` |
 | `ping` | 枚举 registry 全部方法逐个打 `✓` 到 **stderr** | `--data` |
 
-> `call`/`stdio` 只接受 `--data` 是**硬约束**：业务参数全从 stdin params 来。
+> `call` 只接受 `--data` 是**硬约束**：业务参数全从 stdin params 来。
 > 加别的开关会让「CLI 跑通」与「协议跑通」不再是同一件事。
+>
+> 早期的 `stdio`（常连 JSONL RPC 循环）已删除（W3-65）：它只服务测试/调试，
+> 名字又与 core 自己的 `ipc` 形态撞车。需要连发多次就反复起 `call`。
 
 **② 契约可选（2）**——命令**必须存在**，不支持时回 `not_supported` + 退出码 2
 
@@ -165,7 +170,7 @@ glm 的 `agents`（内置智能体表）。
 
 **必须遵守形状**：
 
-- 可重复开关用 **`StrList`**（一个开关一个值，**不切逗号**）：
+- 可重复开关：**一个开关一次只吃一个值、可重复出现、保持顺序、绝不切逗号**：
   `--ref a.png --ref b.jpg --ref <url>`。理由：data URI 本身合法含逗号。
 - 布尔开关用 `--flag`（true）/ `--flag=false`（false），不用 `--no-flag` 反向命名（除 `--no-save`/`--no-cache` 这类历史命名）。
 - 危险操作（删会话）必须 `--yes` 二次确认。
@@ -341,8 +346,9 @@ type Event struct {
 ├─ auths/                     ← 凭据（文件名即凭据标识 = --auth 参数 = core 的 account_uid）
 │   ├─ <prefix>-<id>.json     ← 嵌套形 {auth:{...},account:{...}}；expiresAt 为 Unix 秒 int64
 │   └─ flows/<flow_id>.json   ← 登录流程状态（撤 daemon 后 begin/status 在不同进程）
-├─ logs/<name>.log            ← 日志（每行 fsync；落盘前必经 RedactJSON）
-├─ stat/{stats,daily}.jsonl   ← 统计流水（每行 fsync；未上报 token 写 -1）
+├─ logs/<name>.log            ← 日志（每行 fsync；落盘前必须遮蔽凭据字段）
+├─ stats/                     ← 统计流水（W3-58：文件名形如 plugin@<id>@<YYYYMMDD>.jsonl，
+│                               每行 fsync；未上报 token 写 -1）
 ├─ cache/                     ← 磁盘缓存（可全关）
 │   ├─ home.json              ← 首页 data-build + script src（TTL 30 分钟）
 │   ├─ <token>-<账号>.json    ← 对抗 token（**读到即删**，一次性语义）
@@ -360,7 +366,7 @@ type Event struct {
 | 维度 | glm2cli（智谱清言） | chatgpt-cli（ChatGPT） |
 |---|---|---|
 | **命令数** | 23 | 24 |
-| 契约 4 + 可选 2 | ✅ 全有（`systemone` 恒 not_supported） | ✅ 全有（同） |
+| 契约 3 + 可选 2 | ✅ 全有（`systemone` 恒 not_supported） | ✅ 全有（同） |
 | 会话管理 | 7 个（含 `conv-read`） | 6 个（**无 `conv-read`**，上游无此概念） |
 | 渠道专属 | `agents` | `quota`、`verify` |
 | **`--proxy`** | ✅ 支持（W3-47 合并自 glm-ext：`glm.Opt.Proxy`，空则跟随 `HTTPS_PROXY`） | ✅ 支持 |
@@ -387,15 +393,15 @@ type Event struct {
 
 ### 8.1 必做（缺一即不算完成）
 
-- [ ] `internal/protocol/` 从本仓 **整目录复制**（或直接 `go get github.com/wild-work3/ww3-protocol`）
-- [ ] `cmd/<name>/main.go` 只有 `cli.Main(os.Args[1:])`
-- [ ] 契约 4 命令 + 可选 2 命令（不支持时命令仍在，回 `not_supported` + 退出码 2）
+- [ ] 契约实现就位（Go 可整目录复制参考实现，或 `go get github.com/wild-work3/ww3-protocol`；其它语言按文本契约自实现）
+- [ ] 入口只做「解析参数 + 交给契约外壳」，不含业务逻辑
+- [ ] 契约 3 命令（`call`/`manifest`/`ping`）+ `serve`（声明了 `ui` 时）+ 可选 2 命令（不支持时命令仍在，回 `not_supported` + 退出码 2）
 - [ ] 7 个契约开关（`--proxy` 不支持就写进 `gaps`）
 - [ ] 9 种事件 + 单结构体 `omitempty` + `v:1`
 - [ ] 8 个退出码，`Retryable() = (4||5||6)`
 - [ ] `schema` 命令含 `abilities`/`gaps`/`quirks`
-- [ ] 数据目录三子目录 `auths`/`logs`/`stat` + `cache`
-- [ ] 日志落盘前 `RedactJSON`（零 token 落盘）
+- [ ] 数据目录三契约子目录 `auths`/`logs`/`stats`（+ 自用的 `cache`/`flows` 等私有目录随意）
+- [ ] 日志落盘前递归遮蔽敏感键（零 token 落盘）
 - [ ] `ping` 枚举全部方法（glm 18 个 / chatgpt 20 个，全 ✓）
 
 ### 8.2 有会话概念时追加
@@ -432,7 +438,7 @@ type Event struct {
 ## 9. 红线（沿用 `PLUGIN_CLI.md` + 本层补充）
 
 - ⛔ stdout 只出协议事件；日志/进度/汇总走 stderr
-- ⛔ 零 token 落盘（`RedactJSON` 递归遮蔽 key/token/secret/password/authorization/cookie）
+- ⛔ 零 token 落盘（日志落盘前递归遮蔽 key/token/secret/password/authorization/cookie）
 - ⛔ **不存在「CLI 专用捷径」**：便利命令必须 spawn 自身 `call` 子进程走真实 IPC
 - ⛔ 流式截断不得伪造 `[DONE]`（R36）
 - ⛔ 不虚构上游没有的能力（缺口写 `gaps`，不造假的命令）
@@ -447,7 +453,7 @@ type Event struct {
 
 | 文档 | 管什么 |
 |---|---|
-| `PLUGIN_CLI.md` | **进程形态**：`call`/`stdio` 两态、开关优先级、数据目录三子目录、凭据格式 |
+| `PLUGIN_CLI.md` | **进程形态**：`call` 单形态、开关优先级、共享数据根下的 `auths`/`logs`/`stats` 三子目录、凭据格式 |
 | `PLUGIN_PROTOCOL.md` | **RPC 层**：方法名、params/result 形状、能力声明、错误 kind |
 | **本文** | **命令界面层**：命令命名、开关形状、事件模型、退出码、`schema` 结构 |
 

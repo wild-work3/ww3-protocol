@@ -1,10 +1,21 @@
 # 渠道登录授权范式（AUTH_FLOW）
 
 > 本文是 `PLUGIN_PROTOCOL.md §5.3`（`auth.*` 契约）的**渠道侧映射总表**，
-> 替代旧版 `dev/docs/全渠道登录授权方式梳理.md`（该文是单进程硬编码时代的产物）。
+> 替代旧版单进程 daemon 时代的「全渠道登录授权方式梳理」（那份文档是 4337 行主程序里
+> 硬编码 13 个渠道登录流程的产物）。
 > ww3 的差异：**登录流程归插件，编排归 core**，core 只认范式（Type）不认渠道。
 >
-> 新增渠道前必读；改 `authflow` 契约时先更新本文。Go 类型见 `authflow/authflow.go`。
+> **需求来源**：旧版把「每个渠道怎么登录」写进主程序，新增渠道就要动主程序、且跨机/回调/粘贴
+> 这些共性问题被重复实现 13 遍。归纳后发现差异只落在少数几个维度上（谁发起、要不要本地端口、
+> 能不能跨机、失败怎么兜底），于是压成 6 种范式。
+> **设计取舍**：core 只提供**三个判据**（要不要轮询、要不要开浏览器、能不能粘贴回调）与
+> **五个方法**；跨机场景的唯一通用兜底是「手工粘贴回调」（与自动回调走同一条兑换路径），
+> 而不是为跨机另造一套流程。
+>
+> **本文只写契约**（范式定义、判据、方法、凭据边界）。第 3 节右列是**需求来源溯源**
+> （旧版各渠道实现位置），列出是为了说明"这条事实从哪来"，**不是**要求照抄。
+>
+> 新增渠道前必读；改本契约时先更新本文。
 
 ---
 
@@ -58,13 +69,16 @@ Type.CanPasteCallback()  // 仅 loopback_callback → true
 
 - token **绝不过 IPC**：`auth.status` 只上报 `Account{uid,nickname,region,expires_at,credits}` 事实。
 - 插件把凭据写进**自己**的私有目录 `<data>/auths/`（W3-21 起统一为旧版兼容的 `auths/`，不再用 `<data>/creds/<plugin_id>/`；格式见 `PLUGIN_CLI.md §5.1`），core 不持有、不落盘、不打印。
-- 落盘前必经 `cli.RedactJSON()`（`cli/proc.go`），端到端测试有一条「日志中无明文 token」的断言。
+- 落盘前必须递归遮蔽敏感键（key/token/secret/password/authorization/cookie），端到端测试有一条「日志中无明文 token」的断言。
 
 ---
 
-## 3. 旧版渠道 → 范式映射（13 组，来自旧文 §1 总表）
+## 3. 旧版渠道 → 范式映射（13 组）
 
-| 旧版渠道 | 范式 | 凭据流 / 关键事实 | 旧版参考实现 |
+> 右列是**需求来源溯源**（旧版单进程 daemon 里各渠道的登录实现位置），列出来是为了"这条事实从哪来"，
+> **不是**要求照抄。左右两列的关系是：左边是提炼出的范式，中间是范式归类所需的关键上游事实。
+
+| 旧版渠道 | 范式 | 凭据流 / 关键事实 | 旧版实现（溯源） |
 |---|---|---|---|
 | workbuddy（国内） | `device_poll` | `POST /v2/plugin/auth/state?platform=CLI` → 轮询 `/v2/plugin/auth/token?state=` → `/v2/plugin/login/account` 拿 uid/nickname；无 PKCE，state 由服务端签发 | `dev/internal/login/login.go` |
 | workbuddyai（国际） | `device_poll` | 同上，仅 host 换 `www.workbuddy.ai`；token 响应常缺 `domain`，**须按区域兜底**否则账号被判成 CN | `dev/internal/login_wbai` |
@@ -74,12 +88,12 @@ Type.CanPasteCallback()  // 仅 loopback_callback → true
 | traework | `loopback_callback` | PKCE loopback `?authCodeInfo=`（10 分钟一次性）；**无 state 参数，回调端口是唯一会话锚点**；监听寿命 5 分钟 | `dev/internal/login_trae` |
 | codearts | `loopback_callback` | PKCE + DPoP JWK loopback `?code=`；授权 URL 由 `port` 参数驱动；换临时 AK/SK（15 分钟）+ 安全令牌 | `dev/internal/login_codearts` |
 | lobsterai | `loopback_callback` | code + state loopback（无 PKCE）；**portal 严格只认 127.0.0.1 hostname**；端口可固定（`lobsterai_callback_port`）以便预建 ssh -L | `dev/internal/login_lobsterai` |
-| qwenwork | `loopback_callback` | PKCE(Hydra) loopback `?code=&state=`；redirect_uri 白名单制，回环随机端口是实测允许的例外 | `dev/internal/login_qwenwork` |
+| qwenwork | `device_poll` | 设备授权页 `/device/selectAccounts`：nonce + PKCE，轮询 `/api/v1/deviceToken/poll`；无本机回调（旧 Hydra loopback 流程已被上游替代） | `dev/internal/login_qwenwork` |
 | gemini | `loopback_callback` | OAuth code（**刻意无 PKCE**）loopback；Google installed-app 政策限 `localhost`（不是 127.0.0.1），且可能解析成 `::1` ⇒ 监听器双栈 | `dev/internal/login_gemini` |
 | glm（智谱清言） | `form`（W3-47 起） | 官方无编程式登录：手工粘贴 `chatglm_refresh_token`（浏览器 F12 从 Cookie 复制）。旧版 `dev` 用 CDP 拉独立 profile 浏览器读 Cookie（`dev/internal/login_glm`、`dev/internal/cdp`），ww3 的 `glm-ext` 早期也保留过该路径，现已随 W3-47 一并废弃——**不实现 CDP 自动抓取**（依赖整包 CDP 客户端成本高，且新访客会被上游自动下发访客凭据，故以「能换出真实账号 access_token」为登录完成判据） | `dev/internal/login_glm`、`dev/internal/cdp`（仅旧版） |
 | raccoon（小浣熊） | `cdp_capture` | 同上，读小浣熊网页版 Cookie；未登录时读到访客凭据（`owner_type=visitors`）须判为「尚未登录」 | `dev/internal/login_raccoon` |
-| loomy | `device_poll`（特殊） | 本机引导页 + 短信验证码，插件持 127.0.0.1 监听端口；形态接近 `loopback_callback` 但需用户填码 | `dev/internal/login_loomy` |
-| officeace | `loopback_callback`（两步） | 华为云授权码 + 云端轮询捕获；双层凭据（临时 AK/SK 需续期，R70） | `dev/internal/officeace` |
+| loomy | `credential_import` + `form` | 主路径读本机 Loomy 官方客户端的 `auth-session.json`（零上游请求，再发一次模型目录请求验活）；客户端未装/已退出时退化为表单粘贴 `session`。**不再走 device_poll** | `dev/internal/login_loomy`（historical） |
+| officeace | `device_poll`（两步） | 华为云授权码 + 云端轮询捕获（`POST {cloud}/v1/claw/auth/state` → `GET /v1/claw/auth/code?state=`）；插件**不监听本地端口**，天然可跨机；双层凭据（临时 AK/SK 需续期，R70） | `dev/internal/officeace`（historical） |
 | monkeycode | `credential_import` | 从其本机官方客户端导入凭据 | `dev/internal/monkeycode` |
 | oczen / kilo / cline | `none` 或 `form` | oczen 匿名；kilo 免费池；cline 为 API Key 表单 | `dev/internal/{oczen,kilo,cline}` |
 
@@ -116,28 +130,27 @@ Type.CanPasteCallback()  // 仅 loopback_callback → true
 
 ---
 
-## 5. core 侧落地（已实现）
+## 5. core 侧的编排职责（不是插件义务）
 
-新增文件 `main/core/internal/api/auth.go`（主仓），路由挂在 `/api/auth/*`（gateway 反代为 `/core/auth/*`）：
+登录的**编排**归 core，**流程**归插件。core 对外暴露 `/core/auth/*`（gateway 反代，前端消费）：
 
 | 端点 | 说明 |
 |---|---|
 | `GET /core/auth/methods?channel=<id>` | 转发 `auth.methods`；渠道未声明认证能力时返回**空列表**而不是报错（前端据此不显示登录按钮） |
 | `POST /core/auth/begin` | `{channel_id,method,region,values}` → 记下 `flow_id → {channel,plugin,region}` 归属后转发 `auth.begin` |
-| `POST /core/auth/status` | `{flow_id}` → 转发 `auth.status`；成功后调 `upsertAccount()` 落账号表 + 账号池；**终态结果缓存**在 core 内存（成功结果可重复读取，避免前端在途 poll 把 success 读成 expired） |
-| `POST /core/auth/finish` | `{flow_id,callback_url,values}` → 转发 `auth.finish`（人工粘贴兜底，只有 loopback_callback 用得上） |
+| `POST /core/auth/status` | `{flow_id}` → 转发 `auth.status`；成功后落账号表 + 账号池；**终态结果必须缓存可重放**，否则前端在途 poll 会把 `success` 读成 `expired` |
+| `POST /core/auth/finish` | `{flow_id,callback_url,values}` → 转发 `auth.finish`（人工粘贴兜底，只有 `loopback_callback` 用得上） |
 | `POST /core/auth/cancel` | `{flow_id}` → 转发 `auth.cancel` 并释放记录 |
 
-core 侧三条实现要点（都是踩过的坑）：
+三条**实现无关**的约束（踩过的坑，换任何实现都成立）：
 
-1. **账号内部主键掺渠道 ID**：`config.Account.UID = <插件侧uid>@<渠道ID>`，另存 `RemoteUID` 保存插件侧原始 uid。
-   原因：同一自然人可能同时登录国内版和国际版两个渠道实例，插件侧 uid 相同（mock 两区都回 `wb-uid-001`），
-   不掺渠道 ID 会互相覆盖，`/core/accounts` 只剩一个。
-   所有回传插件控制面的 `uid` 参数必须用 `RemoteUID`（见 `main/core/internal/api/api.go` 的 `remoteUID`）。
-2. **`ControlCall` 的第一参数是插件 ID**，账号相关转发要先用 `Store.Channel(account.ChannelID).PluginID` 反查。
-3. **控制面调用必须带 `config`**：`map[string]any{"uid":..., "config": ch.Config}`。
-   漏传会让插件拿不到 `base_url`/`region`，打到真实上游并 401（联调期踩过）。
+1. **账号内部主键必须掺渠道 ID**：core 用 `<插件侧uid>@<渠道ID>` 作主键、另存插件侧原始 uid。
+   原因：同一自然人可能同时登录国内版和国际版两个渠道实例，插件侧 uid 相同（两区都回同一 uid），
+   不掺渠道 ID 会互相覆盖，账号列表只剩一个。
+   所有**回传插件**的 `uid` 参数必须用插件侧原始 uid。
+2. **控制面调用的寻址键是插件 ID**，不是渠道实例 ID。账号相关转发要先由渠道实例反查插件 ID。
+3. **控制面调用必须带 `config`**（`{uid, config}`）：漏传会让插件拿不到 `base_url`/`region`，
+   打到真实上游并 401（联调期踩过）。
 
-前端（`main/gateway/web/app.js`）已实现登录向导 `openLoginWizard()`：按 `method.type` 渲染，
-`device_poll/loopback_callback/cdp_capture` 走轮询，只有 `loopback_callback`（`can_paste_callback=true`）才显示粘贴框；
-渠道卡片对有 `auth.begin` 能力的渠道显示「登录」按钮，新建渠道保存后也会主动询问是否立即登录。
+前端行为（前端契约，不是插件契约）：登录向导按 `method.type` 渲染，`device_poll`/`loopback_callback`/`cdp_capture`
+走轮询，只有 `can_paste_callback=true`（即 `loopback_callback`）才显示粘贴框；渠道卡片对有认证能力的渠道显示「登录」按钮。

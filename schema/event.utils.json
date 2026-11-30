@@ -31,9 +31,11 @@
             "account_fault",
             "model_blocked",
             "passthrough",
-            "queued"
+            "queued",
+            "reasoning_loop",
+            "not_supported"
           ],
-          "description": "稳定错误码，沿用旧版 provider.ErrKind 全集（IPC_CHAT §4.1，dev/internal/provider/provider.go ErrKind :207-275）。不能凭空新增；如确有扩展需走版本协商。"
+          "description": "稳定错误码，沿用旧版 provider.ErrKind 全集（IPC_CHAT §4.1）。`reasoning_loop`（W3-25 拦截器主动终止）与 `not_supported`（W3-30 可选能力未实现）是 ww3 新增、已在用的两个值。不能凭空新增；确需扩展走版本协商。"
         },
         "scope": {
           "type": "string",
@@ -89,7 +91,7 @@
         },
         "cache": {
           "type": "object",
-          "description": "缓存计量（IPC_CHAT §5），借旧版 ExtractUsageCache 的多形态识别（dev/internal/provider/usage.go :158-205）。",
+          "description": "缓存计量（IPC_CHAT §5），多形态字段名逐个试、认到即止（各上游叫法不同）。",
           "properties": {
             "cached": {
               "type": "integer",

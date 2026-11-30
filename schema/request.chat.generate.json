@@ -82,6 +82,20 @@
     },
     "thinking": {
       "description": "私有透传字段：思考链选项（沿旧版 chatRequest map 透传，IPC_CHAT §2），拦截器只读不改结构。可选。"
+    },
+    "account_uid": {
+      "type": "string",
+      "description": "core 已选定的逻辑账号（凭据标识，= `<data>/auths/<account_uid>.json` 文件名去后缀）。多账号渠道用来取凭据，**不得自行换号**（PLUGIN_PROTOCOL §5.2.1）。单账号 API Key 渠道可忽略。可选。"
+    },
+    "channel_config": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "该渠道实例的配置（endpoint/region/代理/超时等），由 core 在每次 attempt 写入。**可能含 base_url 等渠道事实**；人生凭据由插件私有目录持有，不在本字段。注意：它是**会话面字段**，与 `chat.generate` 之外的通道无关（AGENTS 陷阱 20）。可选。"
+    },
+    "extra": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "调度/扩展字段的容器（不参与模型语义，属于 core 与调用方的内部约定）。可选。"
     }
   },
   "definitions": {
@@ -94,7 +108,7 @@
         "role": {
           "type": "string",
           "enum": ["system", "user", "assistant", "tool"],
-          "description": "消息角色。tool 消息在旧版 anthropic 适配中由 tool_result 拆分而来（dev/internal/gateway/anthropic.go convertAnthropicMessage :208-225）。"
+          "description": "消息角色。tool 消息在 Anthropic→Chat 转换中由 tool_result 拆分而来（内部事实，与实现位置无关）。"
         },
         "content": {
           "description": "消息内容：可为字符串或含 type/text/image 的结构化数组（OpenAI 多模态形态）。可选。",

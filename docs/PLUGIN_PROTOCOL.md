@@ -2,8 +2,17 @@
 
 > 定义 ww3 插件的**进程生命周期 + JSONL RPC 框架 + 能力声明 + 控制面通用能力**。
 > 对话数据面（`chat.generate` 事件/错误/用量归一）见 `IPC_CHAT.md`；二者共享同一底层 RPC。
-> 协议版本、生命周期、插件元数据等结构参考 OpenAI Chat/工具生态与旧版 dev，属权威来源 = 本文档（+ JSON Schema/契约测试）。
 > W3-12：协议一旦被多仓依赖，改动即版本兼容 + 多插件同步升级。
+>
+> **需求来源**：① 每个渠道/拦截器要能独立进程、独立演进、独立发版，就不能共享进程内接口；
+> ② 内部传输必须是跨语言、可独立测试、能人眼调试的——所以选 **stdio + 一行一 JSON**，
+> 而不是 HTTP loopback 或私有二进制协议；③ 插件形态要少到不会选错，所以运行形态收敛为一种。
+> **设计取舍**：结构**参考 OpenAI Chat Completions**（下游/上游生态都熟），但**不是** SSE——
+> SSE 只是对外 HTTP 的序列化方式；能力分「控制面（一次性调用）/ 会话面（流式）」两分，
+> 而不是按渠道分类；错误分类沿用旧版已验证的枚举，让冷却/换号/降级语义可直接迁移。
+>
+> **本文只写契约**（帧形状、方法名、字段、错误码、协商规则）。参考实现的包名/类型名/函数名
+> **都不是契约**，JSON Schema 与样例才是可与实现对照的资产。
 
 ---
 
@@ -14,11 +23,13 @@
 | 控制面 | **一次性调用**（`call` 子命令，一调用一进程） | 不绑定对话的通用能力：`models.list`、`auth.*`、`accounts.*`、`credits.*`、`rewards.*`、`config.*`、`health.check`、`ping` |
 | 会话面 | **一次性调用**（一请求一进程） | 流式对话：`chat.generate`（契约见 IPC_CHAT.md） |
 
-> **W3-20**：渠道插件不常驻。控制面与会话面都是「一次调用一个进程」，用完即回收；
-> 同一插件也支持 `stdio` 常连形态（共用同一份方法表），但那是给自测/调试与拦截器用的。
+> **W3-20/W3-65**：渠道与拦截器插件**都不常驻**。控制面与会话面都是「一次调用一个进程」，
+> 用完即回收；**只有 `call` 一种运行形态**（早期的 `stdio` 常连形态已删除——它只服务测试/调试，
+> 且名字与 core 自身的 `ipc` 形态混淆）。双向流（`hook.stream`）不需要常连：
+> 一个 `call` 进程内即可先收事件、再回灌 push 帧。
 
 - **多轮不绑进程（W3-03）**：同一对话的多轮各自启动独立 Worker，**不维护 conversation_id ↔ worker/PID 映射**；需要跨请求状态（如 billion-context）用显式 `conversation_id` + 独立持久化，插件自行维护与上游 session 映射。
-- **控制面与会话面用同一 JSONL RPC 基础协议**，仅能力集不同（W3-12 §5）；两者在同一份 `registry()` 里注册，运行形态（call/stdio）只决定进程活多久（见 §3.1.1）。
+- **控制面与会话面用同一 JSONL RPC 基础协议**，仅能力集不同（W3-12 §5）；两者在插件内注册到**同一份方法表**（见 §3.1.2）。
 - stdout 只输出协议消息，**stderr 专用于日志**。
 - 进程启动/监督/回收由 **core 的统一运行时管理器**负责（W3-13 边界 A）；ww3-gateway 只经归一化 IPC 与 core/拦截器通信，不直接调渠道。
 
@@ -62,22 +73,32 @@
 ## 3. 能力声明（manifest / capabilities）
 
 ### 3.1 元数据 manifest
-插件元数据声明执行模式与能力集：
+插件元数据声明执行模式与能力集。
+
+> **插槽制（无 kind 分类）**：插件**没有 `kind` 字段**。插件身份 = 它注册的能力
+> （`capabilities` + `ui` + `tools`），可以同时是拦截器、模型服务、工具、UI 面板的任意组合。
+> 宿主侧把这些「插入点」叫**插槽/slot**，插件侧对应的声明叫**能力**；对应关系：
+>
+> | 插槽（宿主） | 能力声明（插件） |
+> |---|---|---|
+> | `model` | `capabilities.conversation: chat.generate` / `capabilities.control: systemone.decide`·`images.generate` |
+> | `hook` | `capabilities.conversation: hook.stream`·`request.prepare` |
+> | `dashboard` | `ui.main`（主面板标签） |
+> | `settings` | `ui.settings`（设置面板标签） |
+> | `tool` | `tools[]` |
 
 ```
 {
   "id": "custom-api", "name": "自定义模型", "version": "1.0.0",
-  "kind": "channel",                 // channel | hook
-  "default_channels": [             // 预置渠道实例的插件声明；hook 不声明
+  "default_channels": [             // 预置渠道实例的插件声明；不承载渠道的插件不声明
     {"id":"workbuddy","name":"WorkBuddy 国内版"}
   ],
   "multi_channels": false,           // true = 实例由用户自建、可任意多个（W3-44）
   "protocol": { "min": 1, "max": 1 },
   "execution": {
-    "control": "call",               // call | stdio（W3-20；留空视同 call）
-    "conversation": "call",          // call | stdio
-    "max_workers": 4,                // 调用方并发上限提示（0=不限）
-    "idle_timeout_seconds": 0        // 仅 stdio 常连形态有意义
+    "control": "call",               // 只能 "call"（W3-65；留空也视同 call）
+    "conversation": "call",          // 只能 "call"
+    "max_workers": 4                 // 调用方并发上限提示（0=不限）
   },
   "capabilities": {
     "control": ["models.list","auth.begin","accounts.list","credits.get","config.get","config.set","rewards.claim"],
@@ -114,35 +135,39 @@
 
 ### 3.1.1 渠道实例的两种来源（`default_channels` / `multi_channels`）
 
-渠道插件的实例来源只有两种，**必须至少声明其一**（准入测试 `manifest.default_channels` 断言）：
+承载渠道实例（声明了 `chat.generate` 能力）的插件，其实例来源只有两种，**必须至少声明其一**
+（准入测试 `manifest.default_channels` 断言）：
 
 | 声明 | 含义 | 例子 |
 |---|---|---|
 | `default_channels: [{id,name,config}]` | 插件**预置**固定实例，core 安装时幂等补建 | workbuddy 双区、qoder 三区、traework 双变体 |
 | `multi_channels: true` | 实例**由用户在面板自建**、可任意多个；插件不预置（空配置占位渠道只会显示成「不可用」） | custom-api（旧版「自定义模型」） |
 
-`meta.Manifest.MultiChannels`（JSON 键 `multi_channels`，`omitempty`）。两者可同时声明：预置项照常补建，面板另给「实例列表」入口供用户追加。
+JSON 键 `multi_channels`（布尔，可省略）。两者可同时声明：预置项照常补建，面板另给「实例列表」入口供用户追加。
 
-Go 对应 `meta.Manifest.DefaultChannels []meta.DefaultChannel`，每项为 `ID`、`Name`、`Config`；JSON 键分别为 `id`、`name`、`config`（空配置的 Go `omitempty` 序列化会省略 `config`，等同 `{}`）。`id` 是渠道实例 ID，同时**就是模型命名空间前缀**（路由第①级按 `<id>/` 命中，W3-24/W3-44）；同一插件可声明多条默认渠道（如不同地区），每条归属于同一个插件 ID，可分别配置、启停、绑定多个账号。账号身份与渠道实例分别管理，不能因多渠道而合并账号或覆盖其凭据。
+`default_channels` 每项的形状是 `{id, name, config}`（`config` 可省略，省略等同 `{}`）。`id` 是渠道实例 ID，同时**就是模型命名空间前缀**（路由第①级按 `<id>/` 命中，W3-24/W3-44）；同一插件可声明多条默认渠道（如不同地区），每条归属于同一个插件 ID，可分别配置、启停、绑定多个账号。账号身份与渠道实例分别管理，不能因多渠道而合并账号或覆盖其凭据。
 
 安装时仅对**尚不存在的**渠道实例按声明创建默认记录；已有同 ID 渠道（包括用户改过的配置、名称、启停状态及账号）不可被 manifest 覆盖。更新、回滚不重置用户配置。`default_channels` 省略且 `multi_channels` 为假表示不自动创建渠道，仍可由用户手工添加实例；hook 不使用这两个字段。`config` 是初始配置，不是密钥发放机制：缺少必填项的默认渠道只是待配置占位，须按 `config.schema` 填写并验证后才可使用，不可因安装成功就视为可用。
 
 用户自建实例的 ID 约束（core `checkChannelID`）：字母开头、字母/数字/`_`/`-`、首尾不为 `-`、长度 1~32；不得等于 `test`/`detail`/`models_refresh_all`（路由保留字）、不得与已有渠道或任何已安装渠道插件声明的 `default_channels[].id` 同名（否则会把内建渠道的模型前缀抢走）。
 
-卸载只移除插件安装树中的二进制/manifest；core 保存的渠道实例配置、启停状态和账号记录、插件数据目录中的凭据均保留。插件缺席期间这些渠道不可调用；重装同一插件 ID 后恢复原有渠道及凭据，且只补建不存在的默认渠道。明确删除渠道/账号及凭据应走独立的用户操作，不是卸载的副作用。官方 `custom-api` 声明 `multi_channels: true` 且不带 `default_channels`：Provider（渠道标识 + `base_url` + `api_key`）全部由用户在面板「自定义模型」列表增删改，与旧版行为一致；`base_url`/`api_key` 缺失时该实例不可调用。
+卸载只移除插件安装树中的二进制；core 保存的渠道实例配置、启停状态和账号记录、共享 `data/` 下的凭据/统计/日志均保留（W3-58：数据与安装树彻底分离）。插件缺席期间这些渠道不可调用；重装同一插件 ID 后恢复原有渠道及凭据，且只补建不存在的默认渠道。明确删除渠道/账号及凭据应走独立的用户操作，不是卸载的副作用。官方 `custom-api` 声明 `multi_channels: true` 且不带 `default_channels`：Provider（渠道标识 + `base_url` + `api_key`）全部由用户在面板「自定义模型」列表增删改，与旧版行为一致；`base_url`/`api_key` 缺失时该实例不可调用。
 
-### 3.1.2 运行形态（W3-20）
+### 3.1.2 运行形态（W3-20 / W3-65）
 
 | `execution` 取值 | 语义 | 谁用 |
 |---|---|---|
-| `call` | **一次性**：stdin 读一条 `invoke` → 写事件 + 一条 `result` → **进程退出** | 渠道插件（core 一律用这个，控制面与会话面都是） |
-| `stdio` | **常连**：stdin/stdout 上跑 JSONL RPC 循环，直到 EOF | 自测/调试；拦截器插件（按需拉起后常驻） |
+| `call` | **唯一形态**：stdin 读一条 `invoke` → 逐帧写事件 + 一条 `result` → **进程退出** | 所有插件（控制面与会话面都是） |
+| `stdio` | **已删除**（W3-65） | — |
 
-- 同一插件**同时实现两种形态**，二者共用同一份方法表（`plugin.Registry`）——不存在「stdio 能跑、call 跑不通」的捷径。
-- `call` 形态**也必须发事件**（不能只发 result），否则会造出「stdio 正常、call 静默丢内容」的疑难 bug。
-- 渠道插件**禁止常驻**：`call` 进程由调用方（core）拉起，结束即回收；写成 result 后不退出会被 `KillGrace`（默认 5s）强杀。
-- 拦截器插件**按需拉起后常驻**（每次对话都用，反复 spawn 不划算），协议仍是 stdio。
-- 调用方必须做两件事补偿 spawn 成本：**每插件并发信号量**（`max_workers`，未声明默认 4）与**批量串行化 + 间隔**（`BatchGap=200ms`）；不得假定目标机器能毫秒级起进程。
+- 只有**一份方法表**与**一个出口**，因此**不存在捷径**，也不会有
+  「某个形态能跑、另一个形态跑不通」那类分歧。
+- `call` **必须逐帧发事件**（不能只发 result）：攒起来等于把流式退化成一次性，
+  下游网关的首字延迟会等于整段生成时长（W3-49 实测 197ms → 1286ms）。
+- 插件**禁止常驻**：`call` 进程由调用方（core）拉起，结束即回收；写完 result 仍不退出会被调用方强杀（宽限默认 5s）。
+- 拦截器**也是一请求（一流）一进程**（W3-25/W3-49）：双向流在同一 `call` 进程内完成，
+  不需要常连；实测拉起耗时 ≈7ms 且与上游请求并行、不在关键路径上。
+- 调用方必须做两件事补偿启动成本：**每插件并发上限**（`max_workers`，未声明默认 4）与**批量串行化 + 间隔**（默认 200ms）；不得假定目标机器能毫秒级起进程。
 
 ### 3.2 能力分层（W3-12 / §3）
 - **核心必选**：`chat.generate`（含 `models.list`）。
@@ -164,7 +189,7 @@ initialize → capabilities.list → health.check → (业务)… → shutdown
 1. **`initialize`**（invoke）：交换版本/能力/插件 ID；确认兼容区间。
 2. **`capabilities.list`**：返回按角色（control/conversation）分组的支持方法清单。
 3. **`health.check`**：报存活与就绪（见 §5）。
-4. **业务调用**：渠道插件每次调用起一个 `call` 进程（控制面与会话面同形态），结束即回收；拦截器插件拉起一次后常驻（见 §3.1.1）。
+4. **业务调用**：渠道与拦截器插件都是每次调用（拦截器是一段流）起一个 `call` 进程，结束即回收（见 §3.1.2）。
 5. **`shutdown`**：优雅退出（关闭端口/持久化）。
 
 不把插件 ID/版本/协议版本写死，由元数据提供并校验。
@@ -191,7 +216,7 @@ health.check => { "state":"ok|degraded|down", "details":{...} }
 ```
 模型命名空间沿用旧版（`PublicModelID`/`UpstreamModelOf`，见 IPC_CHAT §2.1、AGENTS §7.3）。尺寸单位 token（1000=1k）。
 
-#### 5.2.0 思考档位三字段（W3-32，迁移旧版 `provider.ModelInfo`）
+#### 5.2.0 思考档位三字段（W3-32，迁移旧版模型元数据）
 
 | 字段 | 类型 | 语义 |
 |---|---|---|
@@ -207,8 +232,8 @@ health.check => { "state":"ok|degraded|down", "details":{...} }
 插件**不得因为收到 `off` 就不发 `reasoning` 事件**，也**不得因为收到 `on` 就伪造 `reasoning` 事件**——
 一切以上游实际返回为准（R36/W3-10 不得伪造内容）。
 
-清洗口径：去空白、去重保序、丢空串；全部无效时返回 `nil`（`meta.CleanEfforts`，与旧版
-`provider.CleanEfforts` 同口径，对齐 Buddy2api v2.1.11 的「never invent effort lists」原则）。
+清洗口径：去空白、去重保序、丢空串；全部无效时视为**未声明**（`null`），不是空数组。
+对齐 Buddy2api v2.1.11 的「never invent effort lists」原则。
 
 **下游透传**：core `GET /api/channels/{id}/models/detail`（对象数组，含档位）与
 `GET /api/fees`（`models[].efforts`/`default_effort`/`can_disable_thinking`）、
@@ -231,15 +256,14 @@ gateway `GET /v1/models`（`reasoning{supported_efforts,default_effort,can_disab
 约定：
 - 单账号的 API Key 渠道可忽略 `account_uid`（凭据就在 `channel_config` 里）。
 - 凭据本体永远由插件的私有凭据目录持有（`<data>/auths/`，格式与命名见 `PLUGIN_CLI.md §5.1`，W3-21 起与旧版 `wild-work.exe` 的 `auths/` 可互换），不经 IPC（W3-07）。
-- 插件上报账号时用 `meta.AccountInfo.{uid,region,prefixes}`：
+- 插件上报账号时带 `{uid, region, prefixes}` 三字段（`prefixes` 可省略）：
   `prefixes` 是该账号可服务的模型命名空间前缀（双区渠道：国内版 `["workbuddy"]`、国际版 `["workbuddyai"]`），
   core 据此把 `workbuddyai/<model>` 路由到正确渠道实例，**不需要在 core 里写渠道特判**。
 
 #### 5.2.2 `stream_options.include_usage` 的注入口径（W3-33）
 
-旧版在 `dev/internal/upstream/payload.go:41-44` 的 `PrepareBody` 里**集中注入**
-`stream_options={include_usage:true}`（仅当客户端未显式带，决议 D7）。ww3 分层后，
-这是**上游协议细节**，归 **CH（渠道插件）** 在拼上游 body 时注入，不是 core 归一化层的职责：
+旧版是在**拼上游 body 的那一处**集中注入 `stream_options={include_usage:true}`（仅当客户端未显式带，决议 D7）。
+ww3 分层后，"拼上游 body"这个动作整体归**渠道插件**，因此这条注入也归插件，不是 core 归一化层的职责：
 
 - **插件的义务**：拼上游 body 时，若 `stream_options` 键**不存在**则补 `{include_usage:true}`；
   客户端**显式给了**（哪怕 `include_usage:false`）就一律不覆盖（D7）。
@@ -249,8 +273,7 @@ gateway `GET /v1/models`（`reasoning{supported_efforts,default_effort,can_disab
   上游不认这个字段，注了反而改请求体形状（部分上游对 body 做签名/指纹校验）。
 - **core 不做这件事**：`GenerateRequest` 里没有 wire 层的 `stream_options`，只有归一化字段。
 - **gateway 最后一道闸**：若客户端显式 `stream_options.include_usage=false`，而插件又上报了
-  `usage` 事件，gateway 会在写 SSE 时丢掉该帧（`main/gateway/internal/v1/chat.go` 的
-  `includeUsageOf`）——保证下游语义正确。上游用量仍照常入账。
+  `usage` 事件，gateway 会在写 SSE 时丢掉该帧——保证下游语义正确。上游用量仍照常入账。
 - **统一统计来源（W3-34）**：插件只能上报上游事实，不得自己估算。token 字段若上游提供则标记对应
   `*_reported=true`（明确 0 也算实报）；未提供则省略/保持 unknown。core 会在成功请求收口时对缺失维度
   粗估并标记 `*_estimated=true`，且只向下游发送一帧 finalized usage。缓存命中/写入永不估算。
@@ -258,9 +281,9 @@ gateway `GET /v1/models`（`reasoning{supported_efforts,default_effort,can_disab
 ## 5.3 `auth.*`（登录，声明式）
 
 > **本节由 W3-19 重构**：登录差异压成 **6 种范式**（Type），core 只认范式、不认渠道。
-> Go 类型见本仓 `authflow/authflow.go`；13 个旧渠道的映射表见 `docs/AUTH_FLOW.md`。
+> 13 个旧渠道各属哪种范式的映射表见 `docs/AUTH_FLOW.md`；
 > 旧版五类名（`form` / `browser_callback` / `cdp_browser` / `credential_import` / `device_code`）
-> 经 `authflow.Normalize()` 仍可用（不破坏已发布插件）。
+> 需被容忍并归一（等价于本节的 `form` / `loopback_callback` / `cdp_capture` / `credential_import` / `device_poll`）。
 
 | Type（范式） | 含义 | 浏览器回调 | 本地端口 | 跨机 | 旧版渠道 |
 |---|---|---|---|---|---|
@@ -291,7 +314,7 @@ gateway `GET /v1/models`（`reasoning{supported_efforts,default_effort,can_disab
 - **流程归插件，编排归 core**：插件只管一次 flow（起监听/轮询/换 token/落盘），core 只管「起不起轮询、终态回收、账号入库」。
 - **一插件可多账号**：`flow_id` 与账号无绑定关系；成功后的 `account.uid` 才是账号身份。
 
-参考实现（旧版 dev）：loopback PKCE `internal/login_trae`；CDP `internal/login_glm`（共享 `internal/cdp`）。凭据不得写工作目录/日志/临时文件（零 token 落盘，W3-07）。
+各范式的上游事实与关键坑见 `AUTH_FLOW.md §3`。无论用哪种范式：**凭据不得写工作目录/日志/临时文件**（零 token 落盘，W3-07）。
 
 ### 5.4 `accounts.*`
 一个插件可管多个账号（进程≠账号≠session）。
@@ -335,8 +358,8 @@ config.set     => 保存配置
 
 > W3-30 把「非对话、非流式、一次性」的渠道业务能力收进同一套约定，先落两个：
 > `systemone.decide`（结构化决策，OpenCode Zen Jev）与 `images.generate`（生图，含 0~N 参考图，
-> 统一旧版 generations/edits 两个端点）。旧版蓝本：`dev/internal/gateway/gateway.go:246`（/v1/systemone）、
-> `dev/internal/server/handler_images.go`、`dev/internal/glm/image.go`（决议 R106）。
+> 统一旧版 generations/edits 两个端点）。需求来源：旧版即有 `/v1/systemone` 与 `/v1/images/*` 两个
+> 非流式端点（决议 R106），ww3 把它们上升为语言无关的标准可选契约。
 > CLI 命令形状见 `PLUGIN_CLI.md §2.1`；不支持的渠道插件回 `not_supported` 即可（下表）。
 > 语言无关定义：`protocol/schema/params.{systemone.decide,images.generate}.json` 与
 > `result.{systemone.decide,images.generate}.json`，样例 `protocol/test/samples/abilities/`。
@@ -352,7 +375,7 @@ config.set     => 保存配置
 |---|---|
 | 不发事件帧 | §3.1.1「`call` 也必须发事件」只约束**流式**方法；本节方法只写一帧 result |
 | 能力声明为准 | manifest `capabilities.control` 未声明 → core 不调用、前端不显示入口并回可读提示 |
-| 不支持的姿势 | 方法**仍注册**；被调到时回 `kind="not_supported"`、`scope="channel"`（建议 `plugin.HandleUnsupported(method, 中文名)` 一行，落地清单见 AGENTS §2-AB）。存量插件未补的由框架自动回 `not_found`，对 core 二者等价（不冷却、不换号） |
+| 不支持的姿势 | 方法**仍注册**；被调到时回 `kind="not_supported"`、`scope="channel"`（参考实现里可用一行「注册不支持兼容句柄」把这件事写完，不必手拼返回体；落地清单见 AGENTS §2-AB）。存量插件未补的由框架自动回 `not_found`，对 core 二者等价（不冷却、不换号） |
 | 账号与配置 | params 用控制面惯例 `config`（渠道配置，**不含凭据**，W3-07）+ 可选 `uid`（凭据标识=RemoteUID）；**不是**会话面的 `channel_config`（AGENTS 陷阱 20） |
 | 不参与轮转 | 不进 `models.list`、不进 ModelFallback/降级链、不做请求内换号（同步长操作轮转代价高，旧版 `runGLM` 同结论）；但 `session_dead`/`soft_rate` 照常写冷却 |
 | 长超时 | 生图是 10~30s 级同步长调用，core 侧必须用对话级超时（`ChatTimeout=300s` 量级）而非控制面 `DefaultTimeout=30s`（AGENTS 陷阱 23 同类） |
@@ -442,9 +465,9 @@ params：
 | `uid` / `config` | — | 见 §5.8 共同约定 |
 
 **参考图处理（本契约的核心分界）**：
-- 契约**不设张数上限**，怎么用多张参考图完全由插件决定：原生多图直传 / 拼版成一张并标注 `reference1..N`（旧版 glm 的 `imgutil.BuildRefSheet`）/ 逐图多轮 / 先托管图床换公网直链。**core 与 gateway 不拼版、不下载、不托管参考图**（渠道事实归插件，W3-09）。
+- 契约**不设张数上限**，怎么用多张参考图完全由插件决定：原生多图直传 / 拼版成一张并标注 `reference1..N` / 逐图多轮 / 先托管图床换公网直链。**core 与 gateway 不拼版、不下载、不托管参考图**（渠道事实归插件，W3-09）。
 - **不得静默丢弃参考图**：上游有硬上限且无法合并时回 `bad_params`（scope=model）+ 可读原因（含支持张数）；做了合并/降级必须在 `note` 说明。单图硬约束的渠道（glm）多图必须拼版，不能只取第一张装作成功。
-- 体积：JSONL 单帧上限 64MB（`jsonl.Decoder`）、base64 膨胀 4/3 → **单次请求参考图原始字节合计 ≤ 24MB**，超限 `bad_params`；gateway 对 `/v1/images/*` 用 32MiB 独立请求体上限（小于 chat 的 128MiB）。
+- 体积：JSONL 单帧上限 64MB、base64 膨胀 4/3 → **单次请求参考图原始字节合计 ≤ 24MB**，超限 `bad_params`；`/v1/images/*` 的 HTTP 请求体上限 32MiB（小于 chat 的 128MiB）。
 - 隐私（W3-07）：需要把用户参考图上传第三方图床的插件，必须在 `config.schema` 暴露开关（默认关）并在 label 写明去向；**不得静默上传**。
 
 result：
@@ -466,26 +489,50 @@ result：
 - 错误映射（core 执行策略，旧版 `runGLM` 口径）：`session_dead`→401；`soft_rate`→429 + **模型级**冷却；`waf_block`/`account_fault`→502 + 短冷却；`content_blocked`/`bad_params`/`passthrough`→400 不罚号；流截断且无产物→`truncated`，**不得回 `ok:true`、不得伪造产物或补 `[DONE]`**（W3-10/R36）。
 - 上游事实（glm）：文生图 = 对话通道换 `assistant_id=DrawingAssistantID` + `meta_data.cogview{aspect_ratio, rm_label_watermark:true}` + SSE 收 image 项（`part.status=finish`，URL 去重保序，revised prompt 在 `ct.Code`），墙钟兜底 3min；参考图改图 = 同步 `POST /chatglm/drawing-api/v1/image/reference`（`type=Intelligent Editing`，`aspect_ratio` 占位无效，size 被上游忽略）。实测出图 12~15s/4 图、改图 17~22s、不扣积分（决议 R106）。
 
-对外 HTTP 映射（gateway，**已落地** `main/gateway/internal/v1/abilities.go` + `main/core/internal/api/abilities.go`）：`POST /v1/systemone {state,questions,model?,channel_id?,uid?}` → core IPC `systemone.decide`；`POST /v1/images/generations` 与 `POST /v1/images/edits`（multipart 与 JSON 两种形态；`image`/`image[]` 在 gateway 归一成契约的 `images[]`）→ core IPC `images.generate`。三个端点都是**非流式** JSON 应答，不走 chat 的流式管线（W3-13 #9 只约束对话数据面，本节能力非对话）；鉴权与三协议同为 API Key。
+对外 HTTP 映射（gateway，**已落地**）：`POST /v1/systemone {state,questions,model?,channel_id?,uid?}` → core IPC `systemone.decide`；`POST /v1/images/generations` 与 `POST /v1/images/edits`（multipart 与 JSON 两种形态；`image`/`image[]` 在 gateway 归一成契约的 `images[]`）→ core IPC `images.generate`。三个端点都是**非流式** JSON 应答，不走 chat 的流式管线（W3-13 #9 只约束对话数据面，本节能力非对话）；鉴权与三协议同为 API Key。
 错误体口径：`/v1/*` 一律 OpenAI 形状 `{"error":{message,type,code,scope?}}`（`type`/`code` 都填稳定 kind，`scope` 仅 ww3 内部错误带），**不得**把 core 管理面的 `{ok,error,kind,scope}` 直接透给外部客户端。
+
+### 5.9 插件工具（`manifest.tools[]`，W3-66 / W3-67）
+
+插件可声明若干「工具」——每条是**一个已存在的 `capabilities.control` 方法**加一层元数据
+（描述 / 参数 JSON Schema / 输出形态 / 超时 / 默认开关），由 gateway 统一渲染成 agent 可调用的
+`GET|POST /tools/<plugin_id>/<tool_id>`。
+
+- **契约权威：`PLUGIN_TOOLS.md`**（字段表与硬校验、派发与安全边界、HTTP 面、状态码映射、样板、已知缺口）。
+- **只有一种执行形态**（W3-67）：`method` 指向一个控制面方法，core 按**控制面调用的同一路径**派发它。
+  早期 `exec.kind` 的四种形态（`rpc`/`cli`/`http`/`doc`）已删除，`exec` 子对象不再存在。
+  理由：`cli` 绕开并发信号量与 errkind 分类、`http` 从未实现、`doc` 不是执行形态。
+- **tool 不绑定插件分类**：任何插件都能声明；「只有工具、没有对话」的插件声明 `tools`
+  而不声明 `capabilities.conversation` 即可（样板见该文 §5.1）。它只需实现 `manifest` 与工具指向的那个方法。
+- 工具默认**关闭**（`default_enabled=false`），需用户人审开启；开关键是 `"<plugin_id>/<tool_id>"`（插件级，不掺渠道实例）。
+- 工具**不是**新的 RPC 层：它只给既有方法贴标签，不新增执行路径——并发配额、超时、errkind、trace 全部自动继承。
+- `systemone.decide` / `images.generate` **不走**本机制（它们有自己的 `/v1/*` 端点，见 §5.8）。
 
 ---
 
 ## 6. 拦截器（hook）特定协议
 
+**hook 是一个插槽，不是插件的一等分类**：声明了 `capabilities.conversation` 里的
+`hook.stream` / `request.prepare` 的插件即注册到 hook 插槽。同一个插件可以同时注册
+model/hook/ui/tool 多个插槽。
+
 独立 executable，按配置顺序 A→B→C：
 - **请求正向传递、响应事件反向返回**；SSE 逐事件透传，**不得为逆序处理而缓存整段**。
-- 三类 hook：`request.prepare`（标准化/改写请求，**已落地**，形状与安全边界见 `HOOK_PROTOCOL.md §4`）/ `response.event`（单事件流，即 `hook.stream`）/ `request.finalize`（结束状态/错误/用量摘要，**尚未定义**）。
+- 三类 hook：`request.prepare`（标准化/改写请求，**已落地**，形状与回写边界见 `HOOK_PROTOCOL.md §4`）/ `response.event`（单事件流，即 `hook.stream`）/ `request.finalize`（结束状态/错误/用量摘要，**尚未定义**）。
+- **下发不过滤、回写受限**：hook 拿到的请求是完整的一份（含 `channel_config`/`account_uid`/`extra`）——
+  拦截器要能看见真实上下文才能作判断，**在 hook 层裁剪字段是错误设计**；回写只采纳
+  `messages`/`tools`/`tool_choice`（详见 `HOOK_PROTOCOL.md §4.2`）。
 - 更高权限（重试/重放上游/注入工具调用）作为**单独声明的可选能力**，不默认开放。
 - 失败策略：日志/观测类 fail-open；请求变换类默认 fail-closed（可选声明可 fail-open）；流式响应崩溃中断当前流报错（不得伪造正常结束）；超时按策略跳过或终止，不得无限阻塞。
-- 进程形态（W3-25/W3-49 定案）：渠道插件与拦截器插件**都是一请求（一流）一进程**，不常驻；早期“拦截器按需拉起后常驻”的措辞已作废，stdio 长连接只是调试形态。
+- 进程形态（W3-25/W3-49/W3-65 定案）：拦截器与渠道一样**都是一请求（一流）一进程**，不常驻；
+  **只有 `call` 一种形态**，早期“拦截器按需拉起后常驻 / `stdio` 长连接”的措辞均已作废。
 
 ---
 
 ## 7. 错误
 
-- 统一错误结构含 `kind`（沿用 `provider.ErrKind` 全集，见 IPC_CHAT §4.1）+ `scope`（request/model/account/channel）。
-- 新增稳定错误码 `not_supported`（W3-30，additive）：渠道不支持某标准可选业务能力（§5.8）。scope=channel，**不冷却、不换号**（`errkind.Rotatable` 默认 false），core/前端转可读提示；与 `not_found`（框架对未注册方法的默认回包）对 core 等价处理。
+- 统一错误结构含 `kind`（全集见 IPC_CHAT §4.1）+ `scope`（request/model/account/channel）。
+- 新增稳定错误码 `not_supported`（W3-30，additive）：渠道不支持某标准可选业务能力（§5.8）。scope=channel，**不冷却、不换号**（该 kind 的 `retryable` 恒为 false），core/前端转可读提示；与 `not_found`（框架对未注册方法的默认回包）对 core 等价处理。
 - core 据 scope/kind 决定冷却、换号、降级、透传策略；原则：**插件报告事实，core 执行策略**——插件不得私自重试多次/换模型/吞错。
 - 终止事件只能一次（completed/incomplete/error）。
 
@@ -494,24 +541,34 @@ result：
 ## 8. 契约可测试性 & 注册
 
 - 契约 = 文档 + JSON Schema + 标准样例 + 错误场景测试 + 跨语言契约测试（W3-13 边界 B）。
-- 现有 schema：`protocol/schema/{request.chat.generate,event.chat.stream,event.utils}.json`；
-  **W3-30 新增**（一次性能力，invoke→result 单帧，无事件流）：
-  `params.systemone.decide.json`、`result.systemone.decide.json`、`params.images.generate.json`、`result.images.generate.json`，
-  样例在 `protocol/test/samples/abilities/`（现有跑器只扫 `samples/*.jsonl`，不递归该子目录；接入方式见 `protocol/test/README.md` 的 TODO）。
-- 更新/分发 / 插件清单（目录清单 + 版本清单、SHA-256、签名、原子切换、回滚）见 `PLUGIN_REGISTRY.md`（待冻结，AGENTS §H）。
+- JSON Schema（**契约资产，语言无关**）：
+  - 对话流：`request.chat.generate.json` / `event.chat.stream.json` / `event.utils.json`；
+  - 一次性能力（W3-30，invoke→result 单帧、无事件流）：`params.systemone.decide.json` / `result.systemone.decide.json` /
+    `params.images.generate.json` / `result.images.generate.json`。
+- 标准样例：`protocol/test/samples/*.jsonl`（对话流）与 `samples/abilities/*.jsonl`（一次性能力）。
+- 跨语言断言：Node 与 Python 各一份实现，跑同一批样例（当前覆盖对话流；一次性能力的断言尚未接入，
+  清单见 `protocol/test/README.md`）。
 - 插件 ID/版本/协议版本由元数据提供并校验，不写死。
 
 ---
 
 ## 9. 完整样例：`auth` 控制面（loopback）交互
 
+> 注意 `auth.status` 的入参是 `flow_id`（不是 `poll_key`），`auth.begin` 的入参是 `{method,region,values,account_uid}`
+> （不是 `type`），且**登录进度不靠事件帧推送**——一次 `auth.begin` 只回一帧 result，进度全靠 core 反复调 `auth.status` 轮询（W3-19/W3-20：`begin` 与 `status` 可能在不同进程里）。
+
 ```jsonl
-{"v":1,"id":"a1","op":"invoke","method":"initialize","params":{"protocol":1,"plugin_id":"custom-api"}}
-{"v":1,"id":"a1","op":"result","ok":true,"result":{"protocol":1,"capabilities":["models.list","auth.begin","accounts.list","config.get"]}}
-{"v":1,"id":"a2","op":"invoke","method":"auth.begin","params":{"type":"browser_callback"}}
-{"v":1,"id":"a2","op":"event","event":"auth.progress","data":{"callback_url":"http://127.0.0.1:53291/cb?state=abc"}}
-{"v":1,"id":"a3","op":"invoke","method":"auth.status","params":{"poll_key":"k1"}}
-{"v":1,"id":"a3","op":"result","ok":true,"result":{"state":"pending","hint":"请在浏览器完成授权"}}
-{"v":1,"id":"a4","op":"invoke","method":"shutdown","params":{}}
-{"v":1,"id":"a4","op":"result","ok":true,"result":{}}
+{"v":1,"id":"a1","op":"invoke","method":"initialize","params":{"protocol":1,"plugin_id":"traework"}}
+{"v":1,"id":"a1","op":"result","ok":true,"result":{"protocol":1,"capabilities":{"control":["auth.methods","auth.begin","auth.status","auth.finish","auth.cancel","models.list"],"conversation":["chat.generate"]}}}
+{"v":1,"id":"a2","op":"invoke","method":"auth.begin","params":{"method":"pkce-loopback","region":"traework"}}
+{"v":1,"id":"a2","op":"result","ok":true,"result":{"flow_id":"f-7f3a","type":"loopback_callback","auth_url":"https://…/authorize?…","callback_url":"http://127.0.0.1:53291/cb","can_paste_callback":true,"next_poll_ms":1500}}
+{"v":1,"id":"a3","op":"invoke","method":"auth.status","params":{"flow_id":"f-7f3a"}}
+{"v":1,"id":"a3","op":"result","ok":true,"result":{"state":"waiting_callback","hint":"请完成授权；若浏览器不在本机，把回调 URL 粘贴回来"}}
+{"v":1,"id":"a4","op":"invoke","method":"auth.status","params":{"flow_id":"f-7f3a"}}
+{"v":1,"id":"a4","op":"result","ok":true,"result":{"state":"success","account":{"uid":"trae-9f11","nickname":"测试号","region":"traework","auth_file":"trae-9f11"}}}
+{"v":1,"id":"a5","op":"invoke","method":"shutdown","params":{}}
+{"v":1,"id":"a5","op":"result","ok":true,"result":{}}
 ```
+
+> 凭据本身**不出现在任何帧里**—— `auth.status` 只回账号事实（`uid/nickname/region/expires_at/auth_file`），
+> token 由插件自己写进 `<data>/auths/<auth_file>.json`。
