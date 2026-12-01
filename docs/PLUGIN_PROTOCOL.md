@@ -254,6 +254,8 @@ gateway `GET /v1/models`（`reasoning{supported_efforts,default_effort,can_disab
 | `channel_config` | core → 插件 | 该渠道实例的配置（endpoint/region/代理等）。**不含任何凭据** |
 
 约定：
+- **代理由 core 统一注入**：用户在 core 侧配置并启用代理（`proxy` + `proxy_enabled`）时，core 会在**每一处**向插件下发的配置里带上 `proxy` 键（会话面 `channel_config` 与控制面 `params.config` 均然，W3-73）。渠道自己显式配置了 `proxy` 时以渠道为准，空串视为未设置。
+- **是否用、怎么用由插件决定**：core 只负责把值送到，**不判断插件支不支持**，也不给插件加「是否启用代理」开关。不支持代理的插件直接忽略该键（合法）。因此支持代理的插件只需在配置里认 `proxy` 一个具体字符串键（`http://`/`https://`/`socks5h://`），不必自己找 core 配置——插件的 `--data` 是共享数据根，它看不到 core 段。
 - 单账号的 API Key 渠道可忽略 `account_uid`（凭据就在 `channel_config` 里）。
 - 凭据本体永远由插件的私有凭据目录持有（`<data>/auths/`，格式与命名见 `PLUGIN_CLI.md §5.1`，W3-21 起与旧版 `wild-work.exe` 的 `auths/` 可互换），不经 IPC（W3-07）。
 - 插件上报账号时带 `{uid, region, prefixes}` 三字段（`prefixes` 可省略）：
@@ -303,7 +305,7 @@ ww3 分层后，"拼上游 body"这个动作整体归**渠道插件**，因此�
 |---|---|
 | `auth.methods` | 返回 `MethodsResult{region, methods[], note}`；一个插件可声明多种方式（同一渠道可同时给 device_poll + credential_import），`Method{ID,Type,Label,Description,Fields,Region,Default}`。`Fields` 是 JSON Schema 子集，前端复用 `schemaForm()` 渲染 |
 | （能力声明） | 需在 manifest `capabilities.control` 里声明 `auth.methods/auth.begin/auth.status/auth.finish/auth.cancel`；core 按能力决定是否给前端显示「登录」按钮（未声明则前端不显示、core 返回可读提示） |
-| `auth.begin` | `BeginRequest{method,region,values,account_uid}` → `BeginResult{flow_id,type,auth_url,user_code,verification_uri,callback_url,debug_port,prompt,expires_at,can_paste_callback,next_poll_ms}`；空字段省略，**不臆造** |
+| `auth.begin` | `BeginRequest{method,region,values,account_uid}` → `BeginResult{flow_id,type,auth_url,user_code,verification_uri,callback_url,debug_port,prompt,expires_at,can_paste_callback,next_poll_ms,fields}`；空字段省略，**不臆造**。`fields`（JSON Schema 子集，与 `auth.methods` 的 `Method.Fields` 同形）是 `type=form` 流程的**必备项**：没有它前端渲染不出输入框、用户无处提交。插件不回时 core 会从 `auth.methods` 的同名方法补齐（core 只搬运，不发明字段）。`values` 允许为空（先 begin 拿 flow_id，再填表走 `auth.finish`），也允许一次带齐（脚本一步完成）。 |
 | `auth.status` | `StatusRequest{flow_id}` → `StatusResult{state,hint,next_poll_ms,account,error,events[]}`；`state` 取 `pending/waiting_user/waiting_callback/waiting_input/success/failed/expired/cancelled`，`State.Terminal()` 判定终态 |
 | `auth.finish` | `FinishRequest{flow_id,callback_url,values}`：手工粘贴回调 URL 或补充表单输入，与自动回调走**同一条**兑换路径（R101 的唯一通用兜底） |
 | `auth.cancel` | `CancelRequest{flow_id}`：关监听器、清理临时 profile、作废 state |
