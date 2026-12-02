@@ -32,7 +32,7 @@ go get github.com/wild-work3/ww3-protocol
 import (
     "github.com/wild-work3/ww3-protocol/chat"     // 归一化对话类型与用量
     "github.com/wild-work3/ww3-protocol/jsonl"    // JSONL 帧
-    "github.com/wild-work3/ww3-protocol/plugin"   // 插件两形态底座（call / stdio）
+    "github.com/wild-work3/ww3-protocol/plugin"   // 插件运行形态底座（唯一形态 call）
     "github.com/wild-work3/ww3-protocol/rpc"      // JSONL RPC 客户端/服务端
     "github.com/wild-work3/ww3-protocol/meta"     // manifest / 模型 / 资源结构
     "github.com/wild-work3/ww3-protocol/cli"      // 命令式 CLI 外壳 + 日志 + 脱敏
@@ -45,9 +45,8 @@ import (
 包依赖关系（无环，`jsonl` 是根）：
 
 ```
-jsonl  ←  rpc  ←  cli
-  ↑        ↑
-  └── plugin ──→ meta
+jsonl  ←  rpc  ←  cli / plugin
+chat / errkind / meta / stat / authflow  （互相独立）
 chat / errkind / meta / stat / authflow  （互相独立）
 ```
 
@@ -65,11 +64,15 @@ chat / errkind / meta / stat / authflow  （互相独立）
 **契约是 append-only 的**：已发布的字段不得改语义、不得删；要改就升 major。
 插件锁 minor（如 `v1.2.0`），这样 `v1.9` 出来老插件不用重编译。
 
+已发布：`v1.0.0`（首版）→ `v1.1.0`（call-only + 插槽制 + 工具总线 + `request.prepare`）→
+**`v1.2.0`（`authflow.BeginResult.Fields` + `meta.DefaultChannel.Free`）**，18 个插件仓自 v1.2.0 起改为直接依赖本仓。
+
 ## 与其他仓的关系
 
 | 仓 | 关系 |
 |---|---|
-| [`wild-work3/wild-work3`](https://github.com/wild-work3/wild-work3) | 主程序（gateway + core + 官方样板）。**本仓的 Go 代码是它的副本**，主仓内嵌同一份 `protocol` 包以保持「克隆即可构建」 |
+| [`wild-work3/wild-work3`](https://github.com/wild-work3/wild-work3) | 主程序（gateway + core + 官方样板）。**本仓的 Go 代码是它的副本**（由 `temp/gen_protocol_repo.py` 生成），主仓内嵌同一份 `protocol` 包以保持「克隆即可构建」 |
+| 18 个独立插件仓（`ww3-cline-ext` … `ww3-chatgpt-cli`） | **本仓是它们的直接依赖**（W3-81 起）：`require github.com/wild-work3/ww3-protocol` + `go mod vendor`。以前它们各自复制一份 `internal/protocol/` |
 | [`wild-work3/ww3-conformance`](https://github.com/wild-work3/ww3-conformance) | 契约符合性自检工具（**不是门禁**）。它按文本契约独立实现最小 framing，不复用本仓代码 |
 | [`wild-work3/ww3-ext-registry`](https://github.com/wild-work3/ww3-ext-registry) | 插件市场注册表 |
 
