@@ -66,7 +66,7 @@
       "method": "conv.list",             // 必填：控制面方法名，**必须**在 capabilities.control 里声明
       "output": "json",                  // 可选：json（默认）| text
       "timeout_seconds": 30,             // 0/缺省 = 用调用方默认（core 30s；gateway 60s+5s 兜底）
-      "default_enabled": false           // true = 装机即启用；**缺省 false，需人审开启**
+      "enable_policy": "default_off"    // required | default_on | default_off（缺省）
     }
   ]
 }
@@ -82,7 +82,10 @@
 | `params` | 若给，必须是合法 JSON 且顶层是**对象** | 拒绝该工具 |
 | `output` | 空 或 `json` / `text` | 拒绝该工具 |
 | `timeout_seconds` | 非负整数 | 拒绝该工具 |
-| `default_enabled` | 布尔 | — |
+| `enable_policy` | `required` / `default_on` / `default_off`，缺省 `default_off` | 非法值拒绝该工具 |
+| `default_enabled` | 旧 manifest 兼容：仅缺少新字段时 true → `default_on`，false → `default_off` | — |
+
+`required` 始终启用且不可关闭（旧配置中的 false 也无效）；`default_on` 默认开、可关闭；`default_off` 默认关、可开启。显式新字段优先。
 
 **`exec` 子对象已不存在**。写老形状（`"exec":{"kind":"rpc","method":"…"}`）会因缺顶层 `method` 被判不合法
 ——**不做静默兼容**（W3-37 定案 4：ww3 尚未发版，契约演进一律 break）。
@@ -93,7 +96,7 @@
 
 1. 插件已装 → 否则 `not_found`（404）
 2. 工具已声明 → 否则 `not_found`（404，文案「插件 X 未声明工具 Y」）
-3. **有效开关为开**（`config.json` 的 `core.tools["<plugin_id>/<tool_id>"]`，缺键回落 `default_enabled`）→ 否则 core 回 `not_supported`
+3. **有效开关为开**（`config.json` 的 `core.tools["<plugin_id>/<tool_id>"]`，缺键回落 `enable_policy`（旧 manifest 回落 `default_enabled`）；`required` 忽略关闭配置）→ 否则 core 回 `not_supported`
    （HTTP 403，文案「请在面板里开启」）。**未启用的调用也要落台账**——「被禁用的工具被反复敲」本身是审计对象，
    所以 gateway 的 `POST` 不拦未启用工具，一律转给 core 判定并记账（`GET` 仍然只列出已启用，agent 看不见）。
 4. `params` 是 JSON 对象（缺省视为空对象）→ 否则 `bad_params`（400）
@@ -114,10 +117,11 @@
 
 ### 2.3 安全边界（硬约束）
 
-- 工具是**插件级**，不是渠道实例级：**不注入 `channel_config` / `account_uid`**。需要渠道配置的调用请用标准能力
-  （`systemone.decide` / `images.generate`），不要做成工具。
+- 工具入口按插件归类；需要账号的工具声明 `account_required:true`。调用方可在请求体顶层指定 `channel_id`；插件仅有一个已启用渠道实例时可省略，多实例且未指定时明确拒绝。core 校验实例归属，从该渠道最近一次成功的模型或工具调用选账号；首次选第一个可用账号（按账号 ID 稳定排序），最近账号不可用时回退到首个可用账号。记录仅在当前 core 进程内，重启后重新选号。无需 `conversation_id`，也不保证与某一条具体对话绑定。
+- core 将选中账号的插件侧 UID 放入控制面 `uid`，并注入该实例的有效 `config`（包含 core 级代理规则）；这两个字段由 core 拥有，调用方不得据此改选其他账号，也不得在工具的公开参数 Schema 中要求填写凭据。未声明账号需求的工具不注入这两个字段。只传凭据标识，绝不传凭据正文。
+- 不提供标准模型对话能力、但需要账号的插件，账号选择配置 UI 暂缓；在可确定渠道与可用账号之前，调用必须明确失败，不可匿名回退。
 - 工具**不提供任何 shell/argv 执行面**（`exec.kind=cli` 已删）——参数是 JSON，由插件自己解释。
-- 工具默认**关闭**（`default_enabled=false`），必须由用户在面板人审后开启：防止"装了插件就自动暴露执行面"。
+- 工具缺省**关闭**（`enable_policy=default_off`），必须由用户在面板人审后开启：防止"装了插件就自动暴露执行面"。
 
 ## 3. HTTP 面（gateway，agent-facing）
 
@@ -145,7 +149,7 @@
 | 端点 | 语义 |
 |---|---|
 | `GET /api/tools`（gateway 反代成 `/core/tools`） | **全量**工具 + 有效开关（面板视角，与 `/tools` 的"仅启用"不同） |
-| `POST /api/tools/config` | `{plugin_id, tool_id, enabled}` → 写 `config.json` 的 `core.tools` 段并落盘 |
+| `POST /api/tools/config` | `{plugin_id, tool_id, enabled}` → 写 `config.json` 的 `core.tools` 段并落盘；`required` 不可关闭 |
 | `GET /api/tools/log?days=&limit=` | 调用台账：汇总（total/ok/failed/avg_ms/by_tool/by_plugin）+ `recent[]`（§5.3） |
 
 `/api/tools/config` 会校验**工具确实存在**（不写幽灵开关）与 `tool_id` 正则。开关键是 `"<plugin_id>/<tool_id>"`
@@ -235,7 +239,7 @@
 2. `method` 在 `capabilities.control` 里，且
    `echo '{"v":1,"id":"1","op":"invoke","method":"<m>","params":{}}' | x.exe call` 能跑通。
 3. 工具方法**只返回业务 JSON**，日志一律走 stderr 与 `<data>/logs/`（否则结果里会混进日志）。
-4. `default_enabled` 保持 `false`（除非有强理由且已在描述里说明风险）。
+4. `enable_policy` 保持 `default_off`（除非有强理由且已在描述里说明风险）；`required` 不可关闭。
 5. `description` 与 `params` 里**没有** `sk-` / `ghp_` / `Bearer ` 之类凭据形状（会被准入测试判 FAIL）。
 6. `timeout_seconds` 与真实耗时匹配（生图 12~22s 这类必须显式给，别落回 30s）。
 7. 若方法会因"渠道不支持"失败，回 `not_supported`（`Rotatable=false`），**不要回 `not_found`**。
