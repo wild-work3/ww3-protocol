@@ -157,7 +157,7 @@ glm 的 `agents`（内置智能体表）。
 
 | 开关 | 用途 | 案例 |
 |---|---|---|
-| `--debug` | 打印调试日志到 stderr | 两者都有 |
+| `--trace <level>` | 调试级别 `off`/`on`/`verbose`（与 `PLUGIN_CLI.md §3.0.2` 同一套三级，**不是**独立的 debug 开关）；`on` 提日志级别、`verbose` 再加报文落盘 | 两者都有 |
 | `--insecure` | 跳过 TLS 校验 | 两者都有 |
 | `--tls-profile` | 指纹 profile（`chrome_152` 等） | chatgpt |
 | `--identity` | 身份头族（`codex` 等） | chatgpt |
@@ -258,7 +258,7 @@ type Event struct {
 | 通道 | 内容 |
 |---|---|
 | **stdout** | 只出 JSONL 事件（一行一条，`SetEscapeHTML(false)`） |
-| **stderr** | 日志、`ping` 的 `✓` 行、`[结果]` 汇总、`--debug` 输出 |
+| **stderr** | 日志、`ping` 的 `✓` 行、`[结果]` 汇总、`--trace on` 起的调试输出 |
 
 **正文只出现一份**：`Proc.Out != nil` 时用 `RawFile`（只写文件），不要再 `Raw`（会写 stderr）。
 

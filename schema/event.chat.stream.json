@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://github.com/wild-work3/protocol/schema/event.chat.stream.json",
   "title": "chat.generate 事件序列（event 流）",
-  "description": "chat.generate 调用过程中逐条输出的事件 schema（每行 = 独立 JSON，JSONL）。\n参考契约：protocol/docs/IPC_CHAT.md §3（事件序列）、§3.1（正文 latch）、§3.2（工具调用合并）、§4（错误）、§5（用量）。\ngateway/core/拦截器/渠道 worker 全链路复用同一套契约（W3-13 #6/#8）。\n用法：对每个事件对象，要求其满足本 schema 的 oneOf 中某一分支（按 event 字段区分）。\n本 schema 的 oneOf 严格对应 IPC_CHAT §3 的事件表。async.complete（同步穿行辅助帧，见 PLUGIN_PROTOCOL.md）不在对话事件序列表内，属预留。\n终止事件 completed/incomplete/error 的唯一性、正文 latch、tool_call index 合并等跨事件序列不变量由契约测试骨架（protocol/test/）断言，不在单事件 schema 内表达。",
+  "description": "chat.generate 调用过程中逐条输出的事件 schema（每行 = 独立 JSON，JSONL）。\n参考契约：protocol/docs/IPC_CHAT.md §3（事件序列）、§3.1（正文 latch）、§3.2（工具调用合并）、§4（错误）、§5（用量）。\ngateway/core/拦截器/渠道 worker 全链路复用同一套契约（W3-13 #6/#8）。\n用法：对每个事件对象，要求其满足本 schema 的 oneOf 中某一分支（按 event 字段区分）。\n本 schema 的 oneOf 严格对应 IPC_CHAT §3 的事件表。\n终止事件 completed/incomplete/error 的唯一性、正文 latch、tool_call index 合并等跨事件序列不变量由契约测试骨架（protocol/test/）断言，不在单事件 schema 内表达。",
   "type": "object",
   "additionalProperties": true,
   "required": ["v", "id", "op", "event"],

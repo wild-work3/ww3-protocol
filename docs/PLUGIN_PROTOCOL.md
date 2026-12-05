@@ -20,7 +20,7 @@
 
 | 角色 | 进程 | 承载能力 |
 |---|---|---|
-| 控制面 | **一次性调用**（`call` 子命令，一调用一进程） | 不绑定对话的通用能力：`models.list`、`auth.*`、`accounts.*`、`credits.*`、`rewards.*`、`config.*`、`health.check`、`ping` |
+| 控制面 | **一次性调用**（`call` 子命令，一调用一进程） | 不绑定对话的通用能力：`models.list`、`auth.*`、`accounts.*`、`credits.*`、`config.*`、`health.check`、`ping` |
 | 会话面 | **一次性调用**（一请求一进程） | 流式对话：`chat.generate`（契约见 IPC_CHAT.md） |
 
 > **W3-20/W3-65**：渠道与拦截器插件**都不常驻**。控制面与会话面都是「一次调用一个进程」，
@@ -62,7 +62,7 @@
 |---|---|
 | 请求关联 | 唯一 `id`（调用方生成）贯穿 invoke 与所有 event/result |
 | 并发在途 | 被调方按 `id` 关联多个并发请求 |
-| 取消 | `op:"invoke", method:"request.cancel", params:{id}` → 中断目标流，随后发唯一终结事件 |
+| 取消 | **靠关闭 stdin / 杀进程**：`call` 形态下调用方取消即关闭子进程 stdin（插件读到 EOF 收尾），超宽限期强杀；**没有**单独在线的 `request.cancel` 帧——一调用一进程，进程本身就是取消单位。详见 IPC_CHAT §6 |
 | 超时 | 连接/认证/首 token/整体/空闲 五类区分（见 IPC_CHAT §6） |
 | 背压 | stdout 写阻塞天然背压；不缓冲整段 |
 | 子进程异常退出 | core 监督并回收，按能力恢复策略处理 |
@@ -92,6 +92,7 @@
   "id": "custom-api", "name": "自定义模型", "version": "1.0.0",
   "default_channels": [             // 预置渠道实例的插件声明；不承载渠道的插件不声明
     {"id":"workbuddy","name":"WorkBuddy 国内版"}
+    // 匿名可用性（可选，见 §3.1.1.1）：anonymous；插件凭据能力由 auth.* 声明
   ],
   "multi_channels": false,           // true = 实例由用户自建、可任意多个（W3-44）
   "protocol": { "min": 1, "max": 1 },
@@ -101,7 +102,7 @@
     "max_workers": 4                 // 调用方并发上限提示（0=不限）
   },
   "capabilities": {
-    "control": ["models.list","auth.begin","accounts.list","credits.get","config.get","config.set","rewards.claim"],
+    "control": ["models.list","auth.begin","accounts.list","credits.get","config.get","config.set"],
     "conversation": ["chat.generate"]
   },
   "ui": {                           // 可选：Web 面板入口（UI 平台化）
@@ -145,13 +146,21 @@
 
 JSON 键 `multi_channels`（布尔，可省略）。两者可同时声明：预置项照常补建，面板另给「实例列表」入口供用户追加。
 
-`default_channels` 每项的形状是 `{id, name, config}`（`config` 可省略，省略等同 `{}`）。`id` 是渠道实例 ID，同时**就是模型命名空间前缀**（路由第①级按 `<id>/` 命中，W3-24/W3-44）；同一插件可声明多条默认渠道（如不同地区），每条归属于同一个插件 ID，可分别配置、启停、绑定多个账号。账号身份与渠道实例分别管理，不能因多渠道而合并账号或覆盖其凭据。
+`default_channels` 每项的形状是 `{id, name, config, anonymous}`（后者可省略，见 §3.1.1.1）。`id` 是渠道实例 ID，同时**就是模型命名空间前缀**（路由第①级按 `<id>/` 命中，W3-24/W3-44）；同一插件可声明多条默认渠道（如不同地区），每条归属于同一个插件 ID，可分别配置、启停、绑定多个账号。账号身份与渠道实例分别管理，不能因多渠道而合并账号或覆盖其凭据。
 
 安装时仅对**尚不存在的**渠道实例按声明创建默认记录；已有同 ID 渠道（包括用户改过的配置、名称、启停状态及账号）不可被 manifest 覆盖。更新、回滚不重置用户配置。`default_channels` 省略且 `multi_channels` 为假表示不自动创建渠道，仍可由用户手工添加实例；hook 不使用这两个字段。`config` 是初始配置，不是密钥发放机制：缺少必填项的默认渠道只是待配置占位，须按 `config.schema` 填写并验证后才可使用，不可因安装成功就视为可用。
 
 用户自建实例的 ID 约束（core `checkChannelID`）：字母开头、字母/数字/`_`/`-`、首尾不为 `-`、长度 1~32；不得等于 `test`/`detail`/`models_refresh_all`（路由保留字）、不得与已有渠道或任何已安装渠道插件声明的 `default_channels[].id` 同名（否则会把内建渠道的模型前缀抢走）。
 
 卸载只移除插件安装树中的二进制；core 保存的渠道实例配置、启停状态和账号记录、共享 `data/` 下的凭据/统计/日志均保留（W3-58：数据与安装树彻底分离）。插件缺席期间这些渠道不可调用；重装同一插件 ID 后恢复原有渠道及凭据，且只补建不存在的默认渠道。明确删除渠道/账号及凭据应走独立的用户操作，不是卸载的副作用。官方 `custom-api` 声明 `multi_channels: true` 且不带 `default_channels`：Provider（渠道标识 + `base_url` + `api_key`）全部由用户在面板「自定义模型」列表增删改，与旧版行为一致；`base_url`/`api_key` 缺失时该实例不可调用。
+
+#### 3.1.1.1 渠道匿名可用性与插件凭据（W3-87 后续修正）
+
+`default_channels[].anonymous` 只说明**该模型渠道实例不带凭据也可调用**；不表示模型免费，也不控制插件是否允许添加凭据。存量 `free:true` 在读取时折算成匿名可用，旧字段不再用于新插件。`multi_channels` 是**渠道实例由用户自建**的布尔声明，当前 `custom-api` 使用它；它不是插件类型，也不代表认证能力。
+
+凭据属于**插件**，不是渠道。声明 `auth.methods` / `auth.begin` 的插件可以提供通用授权入口，即使没有 `default_channels`、`multi_channels` 或 `chat.generate`（例如仅提供网页搜索工具的插件）。`HasChannels()` 只能用于创建模型渠道实例，**不得用于决定是否可以添加凭据**。`auth.begin` 可选传渠道实例作为上下文；不传时凭据按插件 ID 与插件侧凭据标识管理，不向模型账号池伪造渠道。工具调用可选择插件凭据标识，凭据明文仍由插件保管。渠道配置表单与插件认证向导是两条正交入口。
+
+现有渠道账号与模型选号仍沿用渠道归属；纯工具插件不必为认证创建虚拟渠道。
 
 ### 3.1.2 运行形态（W3-20 / W3-65）
 
@@ -170,8 +179,10 @@ JSON 键 `multi_channels`（布尔，可省略）。两者可同时声明：预�
 - 调用方必须做两件事补偿启动成本：**每插件并发上限**（`max_workers`，未声明默认 4）与**批量串行化 + 间隔**（默认 200ms）；不得假定目标机器能毫秒级起进程。
 
 ### 3.2 能力分层（W3-12 / §3）
-- **核心必选**：`chat.generate`（含 `models.list`）。
-- **可选**：`auth.*` / `accounts.*` / `credits.*` / `rewards.*` / `config.*`。
+- **核心必选**（针对**提供模型的插件**）：`chat.generate`，且必须同时提供 `models.list`（客户端靠它发现模型）。
+  > 「必选」说的是「只要你注册 model 插槽，这两个就都得有」；**不提供模型服务的插件不必声明它们**——
+  > 只有 hook / 只有 tools / 只有 UI 的插件都是正当的（W3-71 插槽制）。
+- **可选**：`auth.*` / `accounts.*` / `credits.*` / `config.*` / `stats.get`。
 - **可选业务能力（W3-30）**：`systemone.decide`（结构化决策）/ `images.generate`（生图，含 0~N 参考图）——非流式一次性调用，归控制面，见 §5.8。
 - 能力为稳定机器可读标识；未声明不调用。
 
@@ -258,9 +269,12 @@ gateway `GET /v1/models`（`reasoning{supported_efforts,default_effort,can_disab
 - **是否用、怎么用由插件决定**：core 只负责把值送到，**不判断插件支不支持**，也不给插件加「是否启用代理」开关。不支持代理的插件直接忽略该键（合法）。因此支持代理的插件只需在配置里认 `proxy` 一个具体字符串键（`http://`/`https://`/`socks5h://`），不必自己找 core 配置——插件的 `--data` 是共享数据根，它看不到 core 段。
 - 单账号的 API Key 渠道可忽略 `account_uid`（凭据就在 `channel_config` 里）。
 - 凭据本体永远由插件的私有凭据目录持有（`<data>/auths/`，格式与命名见 `PLUGIN_CLI.md §5.1`，W3-21 起与旧版 `wild-work.exe` 的 `auths/` 可互换），不经 IPC（W3-07）。
-- 插件上报账号时带 `{uid, region, prefixes}` 三字段（`prefixes` 可省略）：
-  `prefixes` 是该账号可服务的模型命名空间前缀（双区渠道：国内版 `["workbuddy"]`、国际版 `["workbuddyai"]`），
-  core 据此把 `workbuddyai/<model>` 路由到正确渠道实例，**不需要在 core 里写渠道特判**。
+- 插件上报账号时带 `{uid, region, auth_file, prefixes?, status?}`：
+  - `auth_file` 是凭据标识（`<data>/auths/<auth_file>.json` 去后缀），**core 拿它当账号主键与 `account_uid`**；缺省时退回 `uid`。
+  - `prefixes` 是该账号可服务的模型命名空间前缀，属于**展示/多账号择号**用的元数据。
+  - `status` 是插件侧看到的账号状态（`ok`/`cooling`/`session_dead`）。
+
+  > **`prefixes`/`status` 不入 core 账号表**：路由的第 ④ 级（命名空间前缀反查）依据的是**渠道已刷新的模型清单**，不是账号上报的 `prefixes`（AGENTS W3-24、§2-AX）。因此这两个字段前端看不到，core 也不据此选号——插件可以报（便于人眼核对），但**不要寄望它们影响路由**。
 
 #### 5.2.2 `stream_options.include_usage` 的注入口径（W3-33）
 
@@ -280,7 +294,7 @@ ww3 分层后，"拼上游 body"这个动作整体归**渠道插件**，因此�
   `*_reported=true`（明确 0 也算实报）；未提供则省略/保持 unknown。core 会在成功请求收口时对缺失维度
   粗估并标记 `*_estimated=true`，且只向下游发送一帧 finalized usage。缓存命中/写入永不估算。
 
-## 5.3 `auth.*`（登录，声明式）
+### 5.3 `auth.*`（登录，声明式）
 
 > **本节由 W3-19 重构**：登录差异压成 **6 种范式**（Type），core 只认范式、不认渠道。
 > 13 个旧渠道各属哪种范式的映射表见 `docs/AUTH_FLOW.md`；
@@ -323,9 +337,13 @@ ww3 分层后，"拼上游 body"这个动作整体归**渠道插件**，因此�
 
 | 方法 | 说明 |
 |---|---|
-| `accounts.list` | 返回账号列表：`uid`/`nickname`/`status`/`login_kind`/`expires_at`/代理等 |
+| `accounts.list` | 返回 `{accounts:[…]}`。每个账号的契约字段：`uid`/`nickname`/`expires_at`/`auth_file`/`login_kind`/`credits`/`unit`/`channel_id`/`region`（`auth_file` 缺省退 `uid`）；`prefixes`/`status` 可报但**core 不消费**（见 §5.2.1） |
 | `accounts.refresh` | 对指定账号刷新凭据 |
-| `accounts.remove` | 移除指定账号 |
+| `accounts.remove` | 移除指定账号（**插件侧可选声明，但 core 当前从不调用**，见下注） |
+
+> 注：`accounts.remove` 是**插件侧可选声明**，但 core 当前**从不调用**它（面板删账号只从 core
+> 配置与账号池移除，**不动插件磁盘上的凭据**，避免误删不可恢复的凭据）。要真删凭据目前只能手工删
+> `<data>/auths/<auth_file>.json`。详见 `docs/Wild-Work特性列表.md §3.1`。
 
 ### 5.5 `credits.*`
 余额/额度查询（旧版 `ResourceItem` 语义，见 IPC_CHAT §5 / AGENTS §7.3）。
@@ -338,15 +356,17 @@ credits.get => { "balance":<num|null>, "unit":"credits|token", "items":[ {"name"
 - `key`：稳定 ID 供 core `stat` 记账差分对账（W3-40 术语统一，旧版叫 ledger）；无 ID 留空退 `name` 伪键。
 - `usable`：区分专用池（如 traework ep=1 官方专用 vs ep=0 本工具）；`info_only`：只展示不参与算术（同时置 usable=true）。
 
-```
-credits.history => 积分明细（可选）
-```
+> `credits.history`（积分明细）与 `rewards.list` 早期被提议但未实现；积分流水由 core 从 `credits.get` 快照差分推导。奖励领取现在统一使用 `rewards.claim`；尚未迁移的插件声明 `accounts.checkin` 时，core 过渡调用旧名。两者仅名称不同，批次语义不变。
 
-### 5.6 `rewards.*`（可选，需幂等键/资格校验）
+### 5.6 `stats.get`（插件自记统计，W3-22）
+
 ```
-rewards.list  => 可领奖励清单
-rewards.claim => 领取（需幂等键）
+stats.get(params: {days, config}) => stat.Summary
 ```
+插件把 `<data>/stats/plugin@<id>@<day>.jsonl` 的流水按 `days` 聚合返回；core 合并成
+`/core/stats/channels`。**只统计 `kind=chat`**；未上报的 token 记 `-1`（不进分母）。
+口径硬约束（`null` ≠ 0、`cached_reported` 区分真 0 与没说）见 `PLUGIN_CLI.md §6`。
+**统计只用于展示，不参与调度**（调度靠 core 的实时状态机与冷却）。
 
 ### 5.7 `config.*`（渠道专属配置 JSON Schema）
 ```
@@ -368,14 +388,14 @@ config.set     => 保存配置
 
 **归面**：两者归**控制面**（manifest `capabilities.control` + `execution.control="call"`）——语义就是
 「一调用一进程、只写一帧 result、无事件流」。术语澄清：ww3 的「控制面」= **所有非流式一次性调用的集合**
-（models/auth/accounts/credits/rewards/config + 本节的生图/决策），不是「只管元数据」；
+（models/auth/accounts/credits/config + 本节的生图/决策），不是「只管元数据」；
 会话面仍是唯一的流式对话契约（`chat.generate` / `hook.stream`）。
 
 共同约定（两个能力都适用）：
 
 | 约定 | 说明 |
 |---|---|
-| 不发事件帧 | §3.1.1「`call` 也必须发事件」只约束**流式**方法；本节方法只写一帧 result |
+| 不发事件帧 | §3.1.2「`call` 也必须发事件」只约束**流式**方法；本节方法只写一帧 result |
 | 能力声明为准 | manifest `capabilities.control` 未声明 → core 不调用、前端不显示入口并回可读提示 |
 | 不支持的姿势 | 方法**仍注册**；被调到时回 `kind="not_supported"`、`scope="channel"`（参考实现里可用一行「注册不支持兼容句柄」把这件事写完，不必手拼返回体；落地清单见 AGENTS §2-AB）。存量插件未补的由框架自动回 `not_found`，对 core 二者等价（不冷却、不换号） |
 | 账号与配置 | params 用控制面惯例 `config`（渠道配置，**不含凭据**，W3-07）+ 可选 `uid`（凭据标识=RemoteUID）；**不是**会话面的 `channel_config`（AGENTS 陷阱 20） |

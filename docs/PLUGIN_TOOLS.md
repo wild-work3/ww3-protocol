@@ -117,7 +117,7 @@
 
 ### 2.3 安全边界（硬约束）
 
-- 工具入口按插件归类；需要账号的工具声明 `account_required:true`。调用方可在请求体顶层指定 `channel_id`；插件仅有一个已启用渠道实例时可省略，多实例且未指定时明确拒绝。core 校验实例归属，从该渠道最近一次成功的模型或工具调用选账号；首次选第一个可用账号（按账号 ID 稳定排序），最近账号不可用时回退到首个可用账号。记录仅在当前 core 进程内，重启后重新选号。无需 `conversation_id`，也不保证与某一条具体对话绑定。
+- 工具入口按插件归类；需要凭据的工具声明 `account_required:true`。若调用方指定 `channel_id`，core 校验渠道归属并从该渠道账号池选账号；只有一个可用渠道实例且未指定凭据时可推断。**插件无渠道也允许持有凭据**：core 从该插件已登记的凭据中选取唯一一份；多份凭据时要求在工具参数中指定已保存的 `uid`，拒绝任意未登记标识。若既有渠道又有插件凭据，显式指定插件凭据优先；未指定时单渠道继续沿用渠道选号。身份仍由插件自身读取，core 不转发明文。渠道最近使用记录仅在当前 core 进程内，重启后重新选号。无需 `conversation_id`，也不保证与某一条具体对话绑定。
 - core 将选中账号的插件侧 UID 放入控制面 `uid`，并注入该实例的有效 `config`（包含 core 级代理规则）；这两个字段由 core 拥有，调用方不得据此改选其他账号，也不得在工具的公开参数 Schema 中要求填写凭据。未声明账号需求的工具不注入这两个字段。只传凭据标识，绝不传凭据正文。
 - 不提供标准模型对话能力、但需要账号的插件，账号选择配置 UI 暂缓；在可确定渠道与可用账号之前，调用必须明确失败，不可匿名回退。
 - 工具**不提供任何 shell/argv 执行面**（`exec.kind=cli` 已删）——参数是 JSON，由插件自己解释。
@@ -133,7 +133,8 @@
 | `GET /tools/<plugin_id>` | 单插件工具列表（`{plugin_id, tools:[…]}`，只含已启用） | ✅ |
 | `GET /tools/<plugin_id>/<tool_id>/schema`、`?stream=1`、`/tools/openapi.json` | — | ❌ **明确不做**：详情里已有 `params` 全量 Schema；流式走 `chat.generate` |
 
-- 派发一律经 stdio IPC（`tools.list` / `tools.invoke`）到 core，**不绕 HTTP 回环**（W3-62）。
+- 派发一律经 **stdio IPC**（`tools.list` / `tools.invoke`）到 core，**不绕 HTTP 回环**（W3-62）。
+  （"stdio IPC" 指 gateway ↔ core 这一层的传输（JSONL over stdin/stdout），与插件侧已删除的 `stdio` 运行形态无关。）
 - **结果渲染由 `output` 决定**：
   - `json`（缺省）：原样回 `result` 的 JSON，`Content-Type: application/json`。**不猜、不解包。**
   - `text`：若 `result` 是 JSON 字符串则解包成纯文本，`Content-Type: text/plain`。
@@ -201,7 +202,7 @@
 ```
 
 - **只记字节数与摘要**（`params_len`/`result_len`/`message`），**不落 `params`/`result` 原文**——
-  工具参数里可能有用户数据（§9 红线延伸）。
+  工具参数里可能有用户数据（沿用「零 token 落盘」红线，见 `PLUGIN_CLI.md` §9）。
 - 失败记 `ok=false` + `err_kind`（`not_supported`/`bad_params`/`session_dead`…），与 chat 错误同口径。
 - 保留窗口与其它流水相同（`keepDays=7`，启动时清理）。
 - 与 W3-40 的「两套并列口径」不冲突：这是 core 记账（`Book`），插件自记仍是 `<data>/stats/plugin@<id>@<day>.jsonl`。
@@ -218,7 +219,7 @@
 ## 5.4 仪表盘（插件贡献的 UI slot）
 
 工具总线的**开关与台账**由一个主面板仪表盘呈现，由声明它的插件提供
-（样板：`agent-hook` 的 `manifest.ui.main = [{id:"agent",title:"Agent 工具",entry:"index.html"}]`）。
+（样板：`agent-hook` 的 `manifest.ui.main = [{id:"agent",title:"工具管理",entry:"index.html"}]`；页面内标题仍是「插件工具管理」，W3-79 改的是标签名）。
 
 - 页面只读/写 **core 的管理面**（`/core/tools` 全量+开关、`/core/tools/config` 改开关、`/core/tools/log` 台账），
   不自己存状态——开关的唯一事实源是 `config.json` 的 `core.tools`。

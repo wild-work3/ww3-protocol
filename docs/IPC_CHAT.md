@@ -84,7 +84,6 @@
 | `reasoning.delta` | `content`(str) | 推理/思考增量（可选，凡上游给 reasoning 才发） |
 | `tool_call.delta` | `index`(int), `id`/`name`/`arguments_fragment`(str) | 工具调用增量：**首片带 id/type/name，后续只带 arguments 片段**；按 `index` 合并（3.2） |
 | `finish_reason` | `reason`(str) | `stop`/`length`/`tool_calls`/`content_filter`…；**截断不得补 `[DONE]` 伪装正常收尾（R36）** |
-| `async.complete` | `request_id` | **预留未定义**（保留位）：当前无任何实现产生或消费它；不要在插件里发，收到就忽略。将来若启用会补进本文与 schema |
 | `usage` | 见 §5 | 用量事件（可多帧，末帧为准或逐帧更新） |
 | `error` | 见 §4 | 终止事件（之一） |
 | `completed` | `request_id`, `finish_reason` | 终止事件（之一）：正常结束 |
@@ -93,6 +92,9 @@
 ### 3.1 正文 latch
 - `content` 用「已取到正文」互斥 latch：一旦任一帧含非空 content，后续空 content 帧不再追加；**空串不占 latch 名额**（OpenAI 风格 role-only 首帧/整条空 message 帧是常态）。
 - 一个请求只能以**一个**终止事件收尾。
+
+> **已删除**：早期版本列过一个 `async.complete`「预留位」，**从未有任何实现产生或消费它**，现已从
+> 事件表与 schema 中移除（不属于契约）。插件不要发，下游收到就忽略——零消费者、零兼容包袱。
 
 ### 3.2 工具调用合并
 - `tool_call.delta` 按 `index` 累积合并到局部表（OpenAI 规范帧带 index 标记分片归属）。
@@ -163,7 +165,7 @@
 
 | 能力 | 语义 |
 |---|---|
-| 取消 | `request.cancel`（invoke）携带 `id` → 被调方中断当前流，随后发一个**唯一**终止事件（`incomplete` cause=cancel 或 `error`） |
+| 取消 | **进程即取消单位**（W3-20/W3-65）：调用方取消 → 关闭子进程 stdin（插件读到 EOF 后收尾）→ 超宽限期（默认 5s）强杀。**不存在在线上的 `request.cancel` 帧**——一调用一进程，没必要再发明一套同进程内的取消协议。插件必须能正确处理 stdin EOF 并及时退出（否则被强杀，最后一条统计可能丢）。 |
 | idle 看门狗 | 连接/认证/首 token/整体/空闲 五类超时需区分（W3-05）；空闲超时 `idle_timeout` 需可从错误形态识别（借 `IsIdleTimeout`） |
 | 背压 | 下游消费慢时，stdout 写阻塞天然提供背压；不缓冲整段（拦截器逐事件透传） |
 | 不可逆边界 | **已发出部分响应后不得透明重放整段生成（W3-10）**；可安全重放需插件显式声明并由 core 裁决 |

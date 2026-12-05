@@ -363,8 +363,8 @@ case "call":
 行内周期），**围栏代码块内不计**，宁可漏报不可误杀；协议侧只盯 `reasoning.delta`
 （可配 `watch: text|both`），命中即返回 `reasoning_loop` 错误，其余事件原样透传。
 - 新增 kind `reasoning_loop`（scope=model，**不可换号**——换号只会让同一死循环重跑）。
-- 同一个插件还声明了 `ui.main = [{id:"agent",title:"Agent 工具"}]` 与一个工具
-  `check-text`（→ `guard.check`），演示「hooks 也能提供 UI 与 agent 工具」（W3-66/W3-68）。
+- 同一个插件还声明了 `ui.main = [{id:"agent",title:"工具管理"}]`（W3-79 改名；页面内标题仍为「插件工具管理」）与一个工具
+  `check-text`（→ `guard.check`），演示「hook 插件也能提供 UI 与 agent 工具」（W3-66/W3-68）。
 
 验证脚本与回归：
 

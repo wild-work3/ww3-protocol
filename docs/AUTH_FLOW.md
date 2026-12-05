@@ -26,7 +26,7 @@
 
 - 加一个渠道 = 改 core（违反 W3-13 边界 A「core 不承载渠道业务」）；
 - 前端要知道哪些渠道需要「粘贴回调 URL」输入框，于是 `manualCallbackKind()` 白名单
-  在 handler 与前端各写一份（旧文 §4.5 的 `TestManualCallbackSingleSource` 就是为此设的锁）；
+  在 handler 与前端各写一份（旧版 dev 文档 §4.5 的 `TestManualCallbackSingleSource` 就是为此设的锁）；
 - 跨机失败的根因（回调写死回环）散落在 5 个 `login_*` 包里重复解释。
 
 ww3 的解法：**把登录差异压成 6 种范式**，插件的 `auth.methods` 声明自己属于哪种，
@@ -62,7 +62,7 @@ Type.CanPasteCallback()  // 仅 loopback_callback → true
   机器**上，凭据到不了网关 ⇒ 只能枯等超时。
 - **唯一通用解**：`auth.finish` 让用户把浏览器地址栏里打不开的那条回调 URL 原样粘回来，
   插件解析出 code 后走**与自动回调完全相同**的兑换路径。不依赖网关机有人。
-- **明确不做**（沿用旧文 §4.4）：CDP 化五渠道（只解决「人在网关机前」，本工具主流部署
+- **明确不做**（沿用旧版 dev 文档 §4.4 的结论）：CDP 化五渠道（只解决「人在网关机前」，本工具主流部署
   形态是远端面板 + 无人值守）、回调改 LAN IP（LobsterAI 已实测证伪）。
 
 ### 2.3 凭据边界（硬红线 W3-07）
@@ -136,9 +136,9 @@ Type.CanPasteCallback()  // 仅 loopback_callback → true
 
 | 端点 | 说明 |
 |---|---|
-| `GET /core/auth/methods?channel=<id>` | 转发 `auth.methods`；渠道未声明认证能力时返回**空列表**而不是报错（前端据此不显示登录按钮） |
-| `POST /core/auth/begin` | `{channel_id,method,region,values}` → 记下 `flow_id → {channel,plugin,region}` 归属后转发 `auth.begin` |
-| `POST /core/auth/status` | `{flow_id}` → 转发 `auth.status`；成功后落账号表 + 账号池；**终态结果必须缓存可重放**，否则前端在途 poll 会把 `success` 读成 `expired` |
+| `GET /core/auth/methods?channel=<id>` 或 `?plugin_id=<id>` | 按渠道上下文或直接按插件转发 `auth.methods`；两目标不可同时指定，未声明认证能力时返回空列表 |
+| `POST /core/auth/begin` | `{channel_id,method,region,values}` 或 `{plugin_id,method,region,values}`；只选一个目标，记录 flow 归属后调用 `auth.begin` |
+| `POST /core/auth/status` | `{flow_id}` → 转发 `auth.status`；渠道授权成功后更新渠道账号池，插件级授权成功后仅记录插件凭据元数据、不伪造渠道；**终态结果必须缓存可重放** |
 | `POST /core/auth/finish` | `{flow_id,callback_url,values}` → 转发 `auth.finish`（人工粘贴兜底，只有 `loopback_callback` 用得上） |
 | `POST /core/auth/cancel` | `{flow_id}` → 转发 `auth.cancel` 并释放记录 |
 
