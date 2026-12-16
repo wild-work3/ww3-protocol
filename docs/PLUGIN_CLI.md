@@ -171,7 +171,7 @@ x.exe images --data ./data --auth glm-308790 --prompt "把参考图1的人物放
 | `--data <dir>` | 除 `manifest` 外全部（§2） | 插件数据目录（`auths/`、`logs/`、`stats/` 的父目录）。**W3-58 起 core 给所有插件传同一个 `<安装根>/data`**（装配内共享，靠文件名前缀区分归属）；独立运行时仍可指向任意目录。缺省：`$WW3_DATA` → exe 所在目录。`manifest` 刻意**不认**它（传了应报未知开关并退 2）——否则插件在 exe 目录里拉出 `logs/` 污染安装树 |
 | `--auth <name>` | 需要凭据的命令 | 凭据文件名**不含 `.json`**，即读 `<data>/auths/<name>.json`。例：`--auth workbuddyai-wb-uid-001` |
 | `--config <json>` | `call` 之外的便利命令 | 渠道配置 JSON（`base_url`/`api_key`/`region`/`proxy`/`timeout`…）。`--config @file` 从文件读。让 CLI 脱离 core 也能调插件 |
-| `--proxy <url>` | 同上 | 出站代理 |
+| `--proxy <url>` | 同上 | **备用上游通道**（不是“全局代理”）：只代表用户提供并启用了备用出口，**优先直连、连不上才用它重放**；学习结果由插件自己落盘缓存。语义见 `PLUGIN_PROTOCOL.md §5.2.1` |
 | `--base-url <url>` | 同上 | 上游基址覆盖（联调 / 自建反代 / mock） |
 | `--timeout <sec>` | 同上 | 上游整体超时（流式用 idle 看门狗，此值只约束非流式请求） |
 | `--trace <level>` | 全部 | 调试级别 `off`/`on`/`verbose`（W3-87 三级化，取代旧的 `--trace` + `--debug` 两布尔）。任意位置可出现，自动传给子进程；见 §3.0.2 |
