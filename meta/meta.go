@@ -316,14 +316,15 @@ func ValidToolID(id string) bool {
 	return true
 }
 
-// ValidParamName 校验工具参数名：^[a-z][a-z0-9-]*$（作为 CLI 开关 --<name>）。
+// ValidParamName 校验工具参数名：^[a-z][a-z0-9_-]*$（作为 CLI 开关 --<name>；下划线保留给
+// 既有字段名如 conversation_id / aspect_ratio）。
 func ValidParamName(name string) bool {
 	if name == "" || name[0] < 'a' || name[0] > 'z' {
 		return false
 	}
 	for i := 1; i < len(name); i++ {
 		c := name[i]
-		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
 			return false
 		}
 	}
@@ -358,7 +359,7 @@ func (t Tool) Validate() error {
 	}
 	for _, name := range t.ParamNames() {
 		if !ValidParamName(name) {
-			return fmt.Errorf("工具 %s: 参数名 %q 非法（要求 ^[a-z][a-z0-9-]*$）", t.ID, name)
+			return fmt.Errorf("工具 %s: 参数名 %q 非法（要求 ^[a-z][a-z0-9_-]*$）", t.ID, name)
 		}
 		p := t.Params[name]
 		if !validToolParamType(p.Type) {
