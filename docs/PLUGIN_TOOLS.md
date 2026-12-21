@@ -1,72 +1,102 @@
 # 插件工具总线（`manifest.tools[]` + `/tools/*`）
 
-> **状态**：契约已冻结（W3-66），形态已收敛（**W3-67：只保留一种执行方式**）。
-> 本文是**唯一权威**。早期那份「技能注入拦截器设计」是历史提案，已从主仓 `docs/` 移出（现只留在工作区 `backup/`，不进任何 git 仓），形状一律以本文为准。
-> 相关文档：`PLUGIN_PROTOCOL.md §5.9`（指针）、`PLUGIN_CLI.md §2`（命令契约）。
+> **状态**：W3-96 定案（2026-12-18）。**本文是唯一权威**。
+> 需求来源与设计取舍见文末「§10 决议与理由」；相关文档：`PLUGIN_CLI.md §2.3`（`tool` 命令）、
+> `PLUGIN_PROTOCOL.md §5.9`（指针）、`PLUGIN_CLI.md §3`（标准开关）。
 >
-> **需求来源**：插件已经有一批控制面方法（models/auth/credits/conv…），但 agent 类客户端没法发现与调用它们——
-> 缺一层"机器可读的目录 + 统一的调用入口"。于是让插件在 manifest 里**给既有方法贴标签**，
-> 由 gateway 渲染成 `/tools/*`；core 负责开关（默认关，需人审）与派发。
-> **设计取舍**：① **不新增执行路径**——工具只是既有方法的别名，并发/超时/errkind/trace 全部继承；
-> ② **不按插件 kind 区分**——"只有工具、没有对话"也是一种正当插件；
-> ③ **不做 shell 旁路**（早期 `exec.kind=cli` 已删）——参数是结构化 JSON，argv 拼装永远比它弱；
-> ④ 每次调用（含失败、含被禁用）都落台账，因为审计对象是"调用尝试"而不是"成功调用"。
->
-> **本文只写契约**（manifest 字段、校验规则、HTTP 形状、状态码、台账字段）。
-> 参考实现里的类型名/函数名/调用栈都不是契约。
+> **一句话**：插件在 manifest 里声明若干**工具**——每个工具是一条**插件自带的普通 CLI 命令**
+> （`<plugin> tool --command <tool-id> -- <参数开关...>`），宿主（agent-hook）把 HTTP 的
+> `POST /tools/<plugin>/<tool>` 按 manifest 契约转换成对这条 CLI 的调用。
+> **工具不是 JSONL `call` 方法**：它是 **args 进、stdout 出一个 JSON、退出码结束** 的一进一出形态。
+> 流式对话（`chat.generate`）与拦截器（`hook.stream`）才走 stdio JSONL 流式协议。
 
 ---
 
-## 0. 一句话
+## 0. 两条通道，互不混同
 
-插件可以在 manifest 里**声明若干"工具"**——每条工具是**一个既有的 `capabilities.control` 方法**加一层元数据
-（描述 / 参数 Schema / 输出形态 / 超时 / 默认开关）。gateway 把它渲染成 agent 可直接调用的 HTTP 面
-`GET|POST /tools/<plugin_id>/<tool_id>`；core 负责派发与开关。
+| 形态 | 对象 | 协议 | 谁在用 |
+|---|---|---|---|
+| 对话 / 拦截器 / 控制面 | `chat.generate`、`hook.stream`、`models.list`、`auth.*`… | `call`：stdin 一帧 `invoke` → stdout 事件帧 + 一帧 `result` → 退出（JSONL） | core 调用插件（W3-20/W3-65） |
+| **工具** | `manifest.tools[]` 声明的命令 | **普通 CLI**：`tool ... --command <id> -- 参数...` → stdout 单个 JSON → 退出码 | agent / 用户 / 宿主（W3-96） |
 
-**它不是新的 RPC 层，也不是新的执行路径**：派发**只有一条路**——按**控制面调用的同一路径**去调
-`tool.method`。所以并发上限（`max_workers`）、批量间隔、超时、`errkind` 分类、`trace`、日志**全部自动继承**，没有旁路。
+- **工具 CLI 必须能被普通用户/agent 直接用一般命令行方式调试与使用**（不要求走 HTTP）。
+- 工具 CLI 也受 manifest `params` 约束；参数名即开关名。
+- 早期把工具做成「既有 `capabilities.control` 方法的别名、只走 `call`」的形态（W3-66/67）已废止；
+  `exec{kind:rpc|cli|http|doc}` 与 `method` 字段不再存在。
 
-## 0.1 硬结论：**tool 不绑定插件分类**
+---
 
-`tools` 是**插件级能力**，与插件注册到哪些插槽正交：
+## 1. CLI 形态（W3-96 定案）
 
-- core 聚合时遍历**全部**已装插件（不按分类过滤），派发时也只看插件是否已装（同样不按分类）。
-- 因此模型服务插件、拦截器插件，以及**"只有工具、没有对话"的插件**都能声明工具。
-- "只有工具"的插件声明 `tools` 而不声明任何会话面能力（样板见 §5.1）。它必须实现的命令只有
-  `manifest`；`call` 只会在工具被调用时被执行（每次一个方法），不存在"要实现整套对话"的问题。
+```
+<plugin>[.exe] tool [ww3 标准开关] --command <tool-id> -- [工具参数开关...]
+```
 
-## 0.2 为什么**只有一种**执行方式（W3-67）
+- `tool` 是契约命令（§2.3 `PLUGIN_CLI.md`）：manifest 声明了 `tools[]` 的插件必须实现它。
+- `--command <tool-id>` 必填，值为 `manifest.tools[].id`（也等于 HTTP 路径里的 `<tool>`）。
+- **`--` 是强制分隔符**：
+  - `--` 之前：`tool` 层的 ww3 标准开关（`--data`/`--auth`/`--config`/`--proxy`/`--base-url`/
+    `--timeout`/`--trace`/`--help`/`--version`）与 `--command`；
+  - `--` 之后：该工具的自定义参数，**只由该工具的 `params` 约束**。
+- 因此工具参数可以合法地叫 `--config`、`--auth`、`--data`、`--timeout` 等，不与标准开关冲突
+  （它们在 `--` 之后）。
+- `--help`：`exe tool --help` 列出全部工具（id + description）；
+  `exe tool --command <id> --help`（`--help` 位于 `--` 之前）显示该工具的参数手册。
+  **手册与 manifest 同源**：参数名/类型/必填/默认值/文件语义都从 `manifest.tools[].params` 渲染，
+  不允许手写一份会漂移的帮助。
 
-早期版本有四种 `exec.kind`：`rpc` / `cli` / `http` / `doc`。实测后收敛为一种，理由逐条：
+### 1.1 参数 → 开关
 
-| 旧 kind | 结局 | 理由 |
+参数名即开关名（拼成 `--<参数名>`）；参数名约束 `^[a-z][a-z0-9-]*$`。
+
+| 参数 `type` | CLI 表达（`--` 之后） | 说明 |
 |---|---|---|
-| `cli` | **删** | spawn 插件自身命令，**绕开并发上限与批量间隔**；错误一律压成 `client`（丢掉 `session_dead`/`soft_rate`）；`output:json` 实际返回的是 JSON **字符串**；argv 模板表达不了数组参数（`images --ref a --ref b` 根本写不出来）；不受 `Registry.SetTrace` 管辖；还要多起一层进程。它唯一的独有价值是"让只实现 CLI 的插件也能被调用"——但**能写一个 CLI 子命令就能写一个 `call` 方法**，后者是契约、有结构化参数、有错误分类。适配责任在插件，不该由框架提供更弱的旁路。 |
-| `http` | **删** | 从未实现（直接回 `not_supported`）。插件是进程，要调自己的 HTTP 在方法里调即可；复用 `serve` 通道会让 agent 调用面与浏览器页面面共用鉴权与进程生命周期（页面进程会随访问保活/回收）。 |
-| `doc` | **删** | 不是"执行形态"，而是"**没有执行体**"。想发布知识就写 `description` 与 `/tools/<p>` 手册。 |
-| `rpc` | **保留，且成为唯一形态** | 与 W3-20「一请求一进程 + 并发上限」、W3-59 trace、`errkind` 分类天然一致。 |
+| `string` | `--name <value>` | 文本值；**没有 `@file` 双解释**，文本就是文本 |
+| `integer` / `number` | `--name <数字>` | |
+| `boolean` | `--name`（true）/ `--name=false`（false） | |
+| `string[]` | 同名开关重复出现，保序，不切逗号 | `--tag a --tag b` |
+| `json` | `--name '<json>'` | 任意 JSON 值作为一个参数整体传入 |
+| `file` | `--name <本地路径>` | 单个输入文件（HTTP 侧由 multipart 上传落盘后变成路径） |
+| `file[]` | `--name <路径> --name <路径>` | 多个输入文件，保序 |
+| `output_file` | `--name <路径>` | 输出文件路径，**由 agent-hook 注入**（`<data>/tool_files/<inv>/out/<参数名>`） |
+| `output_dir` | `--name <目录>` | 输出目录，**由 agent-hook 创建并注入**（`<data>/tool_files/<inv>/out`） |
 
-连带删除的死字段：`exec.args`（argv 模板）、`exec.stream`、`examples[]`、`output` 的 `file`/`stream`
-（全都零消费者）。`output` 只剩 `json`（默认）/ `text`。
+- 可选参数未给时：若声明了 `default`，由 **agent-hook 在转换 CLI 参数时补上**（CLI `--` 之后没有
+  JSON Schema 的 default 语义，缺省只能由调用方补）；没声明 `default` 则不传。
+- 必填参数缺失由插件按 manifest 报错（退出码非 0 + `bad_params`）；agent-hook 在 HTTP 侧也做前置校验。
+- `output_file` 与 `output_dir` 互斥且各至多一个，不能声明 `required`，调用方不得传值。
+- 文件类参数没有 `default`；`enum` 只能用于 `string` / `string[]`。
 
-## 1. 事实层：`manifest.tools[]`
+### 1.2 stdout / stderr / 退出码
+
+- **stdout**：成功时输出**单个合法 JSON 对象**（可带统一信封，见 §5）；不得混入日志。
+- **stderr**：日志与诊断。
+- **退出码**：`0` 成功；非 0 失败（推荐复用 `WEB_CLI_CONTRACT.md §4.4` 的 8 值语义：
+  `2` 用法/参数错误、`3` 鉴权错误、`4`/`5`/`6` 可重试类）。`0` 但 stdout 不是 JSON 对象 → 视为契约错误。
+- 插件失败时也可以在 stdout 输出统一信封 `{"ok":false,"code":"<errkind>","error":"..."}`；
+  agent-hook 优先采用信封的 `code`（映射同 §4 状态码表），否则按退出码映射。
+
+---
+
+## 2. 事实层：`manifest.tools[]`
 
 ```jsonc
 {
-  "id": "chatgpt",
-  "capabilities": {"control": ["models.list", "conv.list"], "conversation": ["chat.generate"]},
   "tools": [
     {
-      "id": "conv-list",                 // ^[a-z][a-z0-9-]{1,40}$（2~41 字符，小写开头），插件内唯一
-      "description": "列出网页版 AI 的历史对话标题与时间。",  // 必填非空；给人/模型看的那一行
-      "params": {                        // 可选；参数 JSON Schema，**顶层必须是 object**
-        "type": "object",
-        "properties": {"limit": {"type": "integer", "default": 20}}
-      },
-      "method": "conv.list",             // 必填：控制面方法名，**必须**在 capabilities.control 里声明
-      "output": "json",                  // 可选：json（默认）| text
-      "timeout_seconds": 30,             // 0/缺省 = 用调用方默认（core 30s；gateway 60s+5s 兜底）
-      "enable_policy": "default_off"    // required | default_on | default_off（缺省）
+      "id": "parse-doc",                   // ^[a-z][a-z0-9-]{1,40}$，插件内唯一；即 --command 的值
+      "description": "解析文档并输出结果。", // 必填非空（只要求非空，不做内容规则检查）
+      "account_required": false,           // 需要账号时宿主选号并注入 --auth/--config
+      "timeout_seconds": 60,              // 0/缺省 = 调用方默认 30s
+      "enable_policy": "default_off",     // required | default_on | default_off（缺省 default_off）
+      "params": {                         // 可选；ww3 专用紧凑参数表（**不是 JSON Schema**）
+        "config-file": { "type": "file", "required": true, "description": "要解析的配置文件" },
+        "refs":        { "type": "file[]" },
+        "limit":       { "type": "integer", "default": 20 },
+        "format":      { "type": "string", "enum": ["md", "txt"] },
+        "verbose":     { "type": "boolean", "default": false },
+        "out":         { "type": "output_file" }
+      }
     }
   ]
 }
@@ -76,181 +106,279 @@
 
 | 字段 | 约束 | 违反后果 |
 |---|---|---|
-| `id` | 匹配 `^[a-z][a-z0-9-]{1,40}$`；**同一插件内唯一** | 拒绝该工具 |
-| `description` | 非空白 | 拒绝该工具 |
-| `method` | **必填非空白**；且必须在该插件的 `capabilities.control` 里声明 | 结构校验只查必填；未声明能力 → 派发时 `not_supported`（501，不冷却不换号） |
-| `params` | 若给，必须是合法 JSON 且顶层是**对象** | 拒绝该工具 |
-| `output` | 空 或 `json` / `text` | 拒绝该工具 |
+| `id` | 匹配 `^[a-z][a-z0-9-]{1,40}$`；同一插件内唯一 | 拒绝该工具 |
+| `description` | 非空白（不做内容规则检查） | 拒绝该工具 |
+| `params` | 可选；若给，是 `参数名 -> {type, required?, default?, description?, enum?}` 的扁平表 | 拒绝该工具 |
+| `params.<名>.type` | `string`/`integer`/`number`/`boolean`/`string[]`/`json`/`file`/`file[]`/`output_file`/`output_dir` 之一 | 拒绝该工具 |
+| `params.<名>.required` | 内联在参数声明里（**不用顶层 `required` 数组**）；`output_file`/`output_dir` 不能为 true | 拒绝该工具 |
+| `params.<名>.enum` | 仅 `string`/`string[]` | 拒绝该工具 |
+| `params.<名>.default` | 文件类参数不能有 | 拒绝该工具 |
 | `timeout_seconds` | 非负整数 | 拒绝该工具 |
-| `enable_policy` | `required` / `default_on` / `default_off`，缺省 `default_off` | 非法值拒绝该工具 |
-| `default_enabled` | 旧 manifest 兼容：仅缺少新字段时 true → `default_on`，false → `default_off` | — |
+| `enable_policy` | `required` / `default_on` / `default_off`，缺省 `default_off` | 拒绝该工具 |
+| `output_file` / `output_dir` | 各至多一个，且不能同时声明 | 拒绝该工具 |
 
-`required` 始终启用且不可关闭（旧配置中的 false 也无效）；`default_on` 默认开、可关闭；`default_off` 默认关、可开启。显式新字段优先。
+- **`default_enabled`、`method`、`output`、`exec` 子对象均已删除**，不做兼容：出现即不合法。
+- `required` 始终启用且不可关闭；`default_on` 默认开可关闭；`default_off` 默认关可开启。
+- 工具**不绑定插件分类**：任何插件都能声明（模型服务、拦截器、纯工具插件）。
+- 「只有工具、没有对话」的插件只需实现 `manifest` 与 `tool` 命令（以及它声明的工具命令行为）。
+- 工具不再要求（也不再有）`capabilities.control` 里的某个方法；`tools[]` 本身是独立清单。
 
-**`exec` 子对象已不存在**。写老形状（`"exec":{"kind":"rpc","method":"…"}`）会因缺顶层 `method` 被判不合法
-——**不做静默兼容**（W3-37 定案 4：ww3 尚未发版，契约演进一律 break）。
+---
 
-## 2. 派发路径（core）
+## 3. 派发路径（agent-hook → core → 插件 CLI）
 
-### 2.1 前置检查（顺序固定）
+```
+POST /tools/<plugin>/<tool>
+   ↓ agent-hook：校验参数 → multipart 落盘 → 生成输出路径 → 把 params 转成 CLI 参数数组
+   ↓ core POST /internal/tool-exec {plugin_id, tool_id, args, channel_id, account_required, timeout_seconds}
+   ↓ core：选号（account_required 时）→ 拼 --auth/--config/--proxy → spawn 插件 CLI
+插件：<exe> tool [--data D] [--auth A] [--config C] [--proxy P] [--trace T] --command <id> -- <args...>
+   ↓ stdout JSON + exit code
+agent-hook：解析 JSON → 校验 output_files → 包装响应
+```
 
-1. 插件已装 → 否则 `not_found`（404）
+### 3.1 前置检查（顺序固定，由 agent-hook 在 HTTP 侧先做；core 只做存在性校验）
+
+1. 插件已安装 → 否则 `not_found`（404）
 2. 工具已声明 → 否则 `not_found`（404，文案「插件 X 未声明工具 Y」）
-3. **有效开关为开**（`config.json` 的 `core.tools["<plugin_id>/<tool_id>"]`，缺键回落 `enable_policy`（旧 manifest 回落 `default_enabled`）；`required` 忽略关闭配置）→ 否则 core 回 `not_supported`
-   （HTTP 403，文案「请在面板里开启」）。**未启用的调用也要落台账**——「被禁用的工具被反复敲」本身是审计对象，
-   所以 gateway 的 `POST` 不拦未启用工具，一律转给 core 判定并记账（`GET` 仍然只列出已启用，agent 看不见）。
-4. `params` 是 JSON 对象（缺省视为空对象）→ 否则 `bad_params`（400）
-5. 超时：`timeout_seconds` 优先，缺省 **30s**（工具不是对话量级，**不得**沿用对话的 300s 级超时）
-6. `method ∈ capabilities.control` → 否则 `not_supported`（501）
-7. 通过**控制面调用的同一路径**执行 `method` —— **至此进入唯一执行路径**
+3. 有效开关为开（`<data>/agent-tools.json` 的 `"<plugin_id>/<tool_id>"`，缺键回落 `enable_policy`；
+   `required` 忽略关闭配置）→ 否则 `not_supported`（403，文案「请在面板里开启」）。
+   **未启用的调用也要落台账**（审计对象是调用尝试）。
+4. 参数校验违反 `params` 表（未知参数、必填缺失、类型不符、文件参数缺附件）→ `bad_params`（400）
+5. `output_file`/`output_dir` 由 agent-hook 注入；调用方传了也忽略/拒绝
+6. 超时：`timeout_seconds` 优先，缺省 **30s**
+7. 调用 core 内部通道执行；**core 不理解工具参数/文件语义**，只负责选号、上下文注入与 spawn
 
-该路径自动带来：每插件并发上限（`manifest.execution.max_workers`，缺省 4）、批量间隔、
-一次性进程回收、`errkind` 提取、`--trace` 全链透传。
+### 3.2 账号与配置注入（`account_required: true`）
 
-### 2.2 错误语义
+- core 用与模型账号相同的选号规则（`channel_id` 可指定，只有一个可用渠道实例时可推断；
+  无渠道插件可从插件级凭据中选唯一一份，多份要求在工具参数里指定已登记 `uid`——见 §3.3）。
+- 选中的插件侧 UID 作为 `--auth <uid>`、该渠道实例的有效配置 JSON 作为 `--config <json>`、
+  core 级备用通道作为 `--proxy <url>`（渠道自己显式配了 proxy 时不重复注入），
+  全部放在 **`--` 之前**（标准上下文开关）。
+- 调用方不得在工具参数里要求填写凭据/凭据正文；`uid` 与 `config` 不由工具参数表达。
+- 未声明 `account_required` 的工具不注入 `--auth`/`--config`。
 
-错误 `kind` **原样上抛**，gateway 据此映射状态码（见 §3）。**绝不允许把 kind 压成通用的 `client`**——
-那会让"账号登录态失效"（`session_dead`→401）看起来像"插件内部错误"（502）。
+### 3.3 安全边界
 
-> 工具方法若"不支持"某参数组合，**要回 `not_supported` 而不是 `not_found`**：
-> `not_found` 是「可轮转」类错误，会触发冷却 + 换号；`not_supported` 不会。
+- 不提供任何 shell 解释：agent-hook 用 argv 数组直接 spawn，不经 shell；参数作为独立 argv 元素传递。
+- HTTP 调用的文件输入只能来自 multipart 上传（见 §4.3），不能给服务器本地路径；本地直接跑 CLI 不受此限。
+- 工具默认关闭（`enable_policy=default_off`），需用户在面板人审开启。
 
-### 2.3 安全边界（硬约束）
+---
 
-- 工具入口按插件归类；需要凭据的工具声明 `account_required:true`。若调用方指定 `channel_id`，core 校验渠道归属并从该渠道账号池选账号；只有一个可用渠道实例且未指定凭据时可推断。**插件无渠道也允许持有凭据**：core 从该插件已登记的凭据中选取唯一一份；多份凭据时要求在工具参数中指定已保存的 `uid`，拒绝任意未登记标识。若既有渠道又有插件凭据，显式指定插件凭据优先；未指定时单渠道继续沿用渠道选号。身份仍由插件自身读取，core 不转发明文。渠道最近使用记录仅在当前 core 进程内，重启后重新选号。无需 `conversation_id`，也不保证与某一条具体对话绑定。
-- core 将选中账号的插件侧 UID 放入控制面 `uid`，并注入该实例的有效 `config`（包含 core 级代理规则）；这两个字段由 core 拥有，调用方不得据此改选其他账号，也不得在工具的公开参数 Schema 中要求填写凭据。未声明账号需求的工具不注入这两个字段。只传凭据标识，绝不传凭据正文。
-- 不提供标准模型对话能力、但需要账号的插件，账号选择配置 UI 暂缓；在可确定渠道与可用账号之前，调用必须明确失败，不可匿名回退。
-- 工具**不提供任何 shell/argv 执行面**（`exec.kind=cli` 已删）——参数是 JSON，由插件自己解释。
-- 工具缺省**关闭**（`enable_policy=default_off`），必须由用户在面板人审后开启：防止"装了插件就自动暴露执行面"。
-
-## 3. HTTP 面（gateway，agent-facing）
-
-| 端点 | 语义 | 落地 |
-|---|---|---|
-| `GET /tools` | **已启用**工具的目录（JSON 数组，禁用的不可见） | ✅ |
-| `GET /tools/<plugin_id>/<tool_id>` | **工具详情（JSON）**：`plugin_id/tool_id/description/method/params/output/timeout_seconds/invoke{method,path,body,curl}` | ✅ |
-| `POST /tools/<plugin_id>/<tool_id>` | 执行；body `{"params":{…}}` | ✅ |
-| `GET /tools/<plugin_id>` | 单插件工具列表（`{plugin_id, tools:[…]}`，只含已启用） | ✅ |
-| `GET /tools/<plugin_id>/<tool_id>/schema`、`?stream=1`、`/tools/openapi.json` | — | ❌ **明确不做**：详情里已有 `params` 全量 Schema；流式走 `chat.generate` |
-
-- 派发一律经 **stdio IPC**（`tools.list` / `tools.invoke`）到 core，**不绕 HTTP 回环**（W3-62）。
-  （"stdio IPC" 指 gateway ↔ core 这一层的传输（JSONL over stdin/stdout），与插件侧已删除的 `stdio` 运行形态无关。）
-- **结果渲染由 `output` 决定**：
-  - `json`（缺省）：原样回 `result` 的 JSON，`Content-Type: application/json`。**不猜、不解包。**
-  - `text`：若 `result` 是 JSON 字符串则解包成纯文本，`Content-Type: text/plain`。
-- 错误体统一 `{"ok":false,"error":"…"}`。
-- 状态码映射：`not_supported`→501；`bad_params`/`content_blocked`/`model_blocked`/`prompt_too_long`/`image_invalid`/`passthrough`→400；
-  `session_dead`/`auth`→401；`soft_rate`/`queued`→429；其余→502。
-- **鉴权**：只受 `hostCheck`（默认仅回环）保护，**不引入第三套令牌**（用户定案 W3-69：
-  不要 `skill_token`）。agent 与本程序同机时直接用回环即可；要跨机就把 gateway 关在
-  自己的隧道里（tailscale / ssh -R / frp），**不要把监听改到 `0.0.0.0`**。
-
-## 4. 管理面（core，浏览器）
+## 4. HTTP 面（agent-hook；gateway 按 `manifest.http_routes` 原路径反代）
 
 | 端点 | 语义 |
 |---|---|
-| `GET /api/tools`（gateway 反代成 `/core/tools`） | **全量**工具 + 有效开关（面板视角，与 `/tools` 的"仅启用"不同） |
-| `POST /api/tools/config` | `{plugin_id, tool_id, enabled}` → 写 `config.json` 的 `core.tools` 段并落盘；`required` 不可关闭 |
-| `GET /api/tools/log?days=&limit=` | 调用台账：汇总（total/ok/failed/avg_ms/by_tool/by_plugin）+ `recent[]`（§5.3） |
+| `GET /tools` | **已启用**工具的目录（JSON 数组，禁用的不可见） |
+| `GET /tools/<plugin_id>` | 单插件工具列表 `{plugin_id, tools:[…]}`，只含已启用 |
+| `GET /tools/<plugin_id>/<tool_id>` | 工具详情（JSON）：`plugin_id/tool_id/description/params/timeout_seconds/enable_policy/account_required/file_inputs/file_outputs/invoke{method,path,content_type,body,examples[]}` |
+| `POST /tools/<plugin_id>/<tool_id>` | 执行（JSON 或 multipart） |
+| `GET /tool_downloads/<invocation_id>/out/<rel>` | 下载输出文件（无管理鉴权，靠不可预测的 invocation id） |
+| `GET /tools/<plugin_id>/<tool_id>/schema`、`?stream=1`、`/tools/openapi.json` | 明确不做（详情里已有全量参数表）；流式走 `chat.generate` |
 
-`/api/tools/config` 会校验**工具确实存在**（不写幽灵开关）与 `tool_id` 正则。开关键是 `"<plugin_id>/<tool_id>"`
-（**插件级**，不掺渠道实例 ID）。列表项含 `method`（展示"实际调哪个方法"）。
+### 4.1 JSON 请求
 
-## 5. 样板
+```http
+POST /tools/foo/parse-doc
+Content-Type: application/json
 
-### 5.1 只有工具的插件（不需实现对话）
+{"params": {"limit": 20, "config": "xxx"}, "channel_id": "ch1"}
+```
+
+### 4.2 multipart 请求（含文件输入时使用）
+
+- 固定 JSON 表单字段 **`params`**（就是参数对象，不再套 `request` 外壳）：
+- 可选表单字段 `channel_id`；
+- 文件参数：**表单字段名 = 参数名**；`file[]` 重复同名字段上传多个附件：
+
+```bash
+curl -sS -X POST http://127.0.0.1:7863/tools/foo/parse-doc \
+  -F 'params={"limit":20}' \
+  -F 'config-file=@./config.json' \
+  -F 'refs=@./a.png' \
+  -F 'refs=@./b.png'
+```
+
+agent-hook 处理：
+1. 按 manifest 识别哪些参数是 `file` / `file[]`；
+2. 校验字段存在、数量、必填；
+3. 上传文件落盘到 `<data>/tool_files/<invocation_id>/in/<参数名>/<安全文件名>`（按参数分目录防同名覆盖）；
+4. 把磁盘路径作为 `--<参数名> <路径>` 传给 CLI；
+5. 拒绝路径穿越、非法文件名、超限文件（请求体上限 40MiB）；
+6. 插件只看到本地路径，不需要知道调用方是 JSON 还是 multipart。
+7. JSON 请求里若出现 `file` / `file[]` 参数（或任何调用方提供的本地路径）→ 400 `bad_params`
+   （必须改用 multipart 上传；不使用 `$ww3_file_ref` 之类的占位符——该旧占位符已删除）。
+
+### 4.3 输出文件
+
+- agent-hook 在 `<data>/tool_files/<invocation_id>/out/` 下生成：
+  - `output_file` 参数 → `<out>/<参数名>`（文件路径，父目录建好）；
+  - `output_dir` 参数 → `<out>`（目录本身，建好）。
+- 参数作为 `--<参数名> <绝对路径>` 传给 CLI（位于 `--` 之后）。
+- **无论 `output_file` 还是 `output_dir`，插件都必须在 stdout JSON 的 `output_files` 中显式列出
+  产出的文件**（相对 `<out>` 的路径数组）——agent-hook 不靠列目录猜测。
+- agent-hook 校验后转成下载清单（`{path,url,size}`，`url=/tool_downloads/<id>/out/<rel>`）：
+  - 路径必须位于本次 invocation 的 `out` 目录内；拒绝绝对路径、`..`、符号链接；
+  - 文件必须存在；重复路径报错；
+  - 声明了输出参数但 `output_files` 缺失/为空 → 视为契约错误（不按成功处理）；
+  - 进程退出码非 0 → 不发布下载，清理输出目录；
+  - 空目录输出允许 `output_files: []`（是否算成功由工具语义决定，但字段必须存在）。
+- 每个 invocation 独立目录，并发互不冲突；清理按保留期只删 mtime > 1 天的文件（`/api/tools/storage/clean`）。
+
+### 4.4 响应与错误
+
+统一 JSON 信封：
+
+```json
+{
+  "ok": true,
+  "code": "ok",
+  "data": { "插件 stdout JSON 的 data 或原对象": "..." },
+  "output_files": [
+    { "path": "report.md", "url": "/tool_downloads/<id>/out/report.md", "size": 1234 }
+  ]
+}
+```
+
+- 插件 stdout 若已是统一信封 `{ok,code,data,output_files}`，agent-hook 原样采用；
+  若只是普通 JSON 对象，包成 `{ok:true, code:"ok", data:<原对象>}`。
+- 错误体统一 `{"ok":false,"error":"…","code":"…"}`。
+- 状态码映射（`code` 为 errkind 词表）：`not_supported`→501；`bad_params`/`content_blocked`/`model_blocked`/
+  `prompt_too_long`/`image_invalid`/`passthrough`→400；`session_dead`/`auth`→401；`soft_rate`/`queued`→429；
+  其余→502。退出码映射：`2`→400 `bad_params`、`3`→401 `auth`、`6`→429 `soft_rate`、其他非 0→502。
+- 鉴权：只受 `hostCheck`（默认仅回环）保护，不引入第三套令牌（W3-69）。
+
+---
+
+## 5. 生成给 LLM 的 few-shot（文件上传/下载）
+
+工具详情 `invoke.examples[]` 由 agent-hook 依据 `params` 的 `file`/`file[]`/`output_file`/`output_dir`
+**自动生成**，让 LLM 知道如何调用涉及文件上传的 API：
+
+- 无文件输入：普通 JSON POST 示例；
+- 有 `file` / `file[]`：生成 multipart `curl` 示例，固定 `-F 'params={...}'` 与
+  `-F '<参数名>=@<本地文件路径>'`（`file[]` 重复同名字段）；
+- 有输出参数：示例说明里注明响应含 `output_files` 下载清单，并列出生成清单的字段名；
+- 详情同时透出 `file_inputs[]`、`file_outputs[]`（参数名列表）与 `request_example`/`curl_example`；
+- 插件只在 manifest 声明文件参数能力，**不需要**知道 HTTP multipart 细节。
+- `request_passes` 注入模型工具定义时，`parameters` 由 `params` 转成等价的 JSON Schema
+  （文件输入按 `string` 本地路径暴露；`output_file`/`output_dir` 不出现在模型可见 Schema 中）。
+
+---
+
+## 6. 管理面（agent-hook 仪表盘，经 /ext/agent 反代）
+
+| 端点 | 语义 |
+|---|---|
+| `GET /api/tools` | **全量**工具 + 有效开关（面板视角，与 `/tools` 的“仅启用”不同） |
+| `POST /api/tools/config` | `{plugin_id, tool_id, enabled}` → 写 `<data>/agent-tools.json`；`required` 不可关闭 |
+| `GET /api/tools/log?days=&limit=` | 调用台账汇总 + `recent[]` |
+| `GET /api/tools/storage`、`POST /api/tools/storage/clean` | 工具文件目录占用 / 一键清理（只删 mtime > 1 天） |
+
+- 列表项含 `command`（= 工具 id）与 `params`（参数表），便于面板展示调用方式。
+- 调用台账 `<data>/stats/tool@<YYYYMMDD>.jsonl`（每行 fsync）：每次 `POST`（含失败、含未启用）
+  落一条；**原样记录 params/result**（不脱敏；文件内容不落盘）；字段含 `ts/plugin_id/tool_id/ok/code/
+  err_kind/message/params/result/output_files/time_ms/duration_ms/source`。
+
+---
+
+## 7. 样板
+
+### 7.1 只有工具的插件（不需实现对话）
 
 ```jsonc
 { "id": "acp-bridge", "version": "1.0.0",
   "protocol": {"min": 1, "max": 1},
   "execution": {"control": "call", "conversation": "call", "max_workers": 2},
-  "capabilities": {
-    "control": ["agent.run"],                    // ← 工具指向的方法必须在这里
-    "conversation": []                            // 刻意不声明 chat.generate
-  },
+  "capabilities": {"control": [], "conversation": []},
   "tools": [
     {"id": "run-agent", "description": "把一段任务交给外部 ACP agent 执行并返回结果。",
-     "params": {"type":"object","properties":{"task":{"type":"string"}},"required":["task"]},
-     "method": "agent.run", "output": "json", "timeout_seconds": 300}
+     "params": {"task": {"type": "string", "required": true}},
+     "timeout_seconds": 300}
   ]}
 ```
 
-它只需实现 `manifest` 命令与 `agent.run` 这一个方法。它不声明任何会话面能力，因此不会出现在
-模型路由里（不存在「0 模型 0 账号的渠道」的表现）。
+它只需实现 `manifest`、`call`（协议壳）、`ping` 与 `tool` 命令；`tool --command run-agent -- --task "..."`
+输出单个 JSON 到 stdout。
 
-### 5.2 拦截器插件带工具（同一字段，与插件分类无关）
+### 7.2 拦截器插件带工具
 
 ```jsonc
 { "id": "agent",
-  "capabilities": {"control": ["guard.backtest"], "conversation": ["hook.stream"]},
+  "capabilities": {"control": ["guard.check"], "conversation": ["hook.stream"]},
   "tools": [{"id": "backtest", "description": "用历史日志回放一遍死循环判定。",
-             "params": {"type":"object","properties":{"file":{"type":"string"}},"required":["file"]},
-             "method": "guard.backtest"}]}
+             "params": {"file": {"type": "file", "required": true}},
+             "enable_policy": "default_off"}]}
 ```
 
-## 5.3 调用台账（审计流水）
+调用：`agent-hook.exe tool --data <data> --command backtest -- --file ./log.txt`。
 
-每次 `POST /tools/<plugin>/<tool>`（**含失败**）都落一条：
-
-```
-<data>/stats/tool@<YYYYMMDD>.jsonl      一天一个文件，插件/工具名在行内
-```
+### 7.3 文件工具（上传 + 输出清单）
 
 ```jsonc
-{"ts":"2026-11-26T23:04:34+08:00","plugin_id":"agent","tool_id":"check-text",
- "method":"guard.check","ok":true,"params_len":1401,"result_len":188,"time_ms":19,"source":"api"}
+{ "id": "document-kit",
+  "tools": [{
+    "id": "reconcile-expenses", "description": "按规则核对采购报销明细",
+    "enable_policy": "default_on",
+    "params": {
+      "records": {"type": "file[]", "required": true},
+      "policy":  {"type": "file",   "required": true},
+      "result":  {"type": "output_file"}
+    }
+  }]
+}
 ```
 
-- **只记字节数与摘要**（`params_len`/`result_len`/`message`），**不落 `params`/`result` 原文**——
-  工具参数里可能有用户数据（沿用「零 token 落盘」红线，见 `PLUGIN_CLI.md` §9）。
-- 失败记 `ok=false` + `err_kind`（`not_supported`/`bad_params`/`session_dead`…），与 chat 错误同口径。
-- 保留窗口与其它流水相同（`keepDays=7`，启动时清理）。
-- 与 W3-40 的「两套并列口径」不冲突：这是 core 记账（`Book`），插件自记仍是 `<data>/stats/plugin@<id>@<day>.jsonl`。
+CLI：`document-kit.exe tool --data <data> --command reconcile-expenses -- --records a.csv --records b.csv --policy p.json --result <out>/result`
+stdout：`{"ok":true,"code":"ok","data":{…},"output_files":["result"]}`。
 
-**读取**：`GET /api/tools/log?days=7&limit=50`（gateway 反代成 `/core/tools/log`）→
+---
 
-```jsonc
-{"days":7,"total":2,"ok":1,"failed":1,"avg_ms":9,
- "by_tool":[{"plugin_id":"agent","tool_id":"check-text","total":2,"ok":1,"failed":1,"avg_ms":9,"last_ts":"…"}],
- "by_plugin":[…],
- "recent":[{"ts":"…","plugin_id":"…","tool_id":"…","ok":false,"err_kind":"not_supported","time_ms":3}]}
-```
+## 8. 校验清单（新增/改工具时逐条过）
 
-## 5.4 仪表盘（插件贡献的 UI slot）
+1. `manifest --out` 的 `tools[]` 逐字段满足 §2 硬约束；**不出现** `method`/`output`/`exec`/`default_enabled`。
+2. `exe tool --command <id> --help` 与 manifest `params` 一致（同一数据源渲染）。
+3. 直接命令行调用 `exe tool --data <d> --command <id> -- ...` 能成功输出单个 JSON；
+   失败时退出码非 0（或 stdout 信封 `ok:false`）。
+4. stdout 只有业务 JSON；日志一律走 stderr 与 `<data>/logs/`。
+5. `enable_policy` 保持 `default_off`（除非有强理由并在描述说明风险）；`required` 不可关闭。
+6. `timeout_seconds` 与真实耗时匹配（生图 12~22s 这类必须显式给）。
+7. 声明了 `file`/`file[]` 的参数没有 `default`、没有 `@file` 双解释；插件只从收到的路径读文件。
+8. 声明了 `output_file`/`output_dir` 的工具：stdout 必须提供 `output_files`（相对 `<out>` 的路径），
+   且只在成功时列出的文件真实存在。
+9. 若方法会因“渠道不支持”失败，回 `not_supported`（不冷却不换号），不要回 `not_found`。
 
-工具总线的**开关与台账**由一个主面板仪表盘呈现，由声明它的插件提供
-（样板：`agent-hook` 的 `manifest.ui.main = [{id:"agent",title:"工具管理",entry:"index.html"}]`；页面内标题仍是「插件工具管理」，W3-79 改的是标签名）。
+---
 
-- 页面只读/写 **core 的管理面**（`/core/tools` 全量+开关、`/core/tools/config` 改开关、`/core/tools/log` 台账），
-  不自己存状态——开关的唯一事实源是 `config.json` 的 `core.tools`。
-- **配置也放这个页面**，不单独注册 `settings` slot（用户定案）。
-- 页面在 gateway 的 iframe 里，所以对宿主的请求用**根绝对路径** `/core/...`（由浏览器发往宿主 origin）；
-  只有文档内资源（`<script>`/`<link>`/`<img>`）必须用**相对路径**（§5.2 反代剥前缀）。
-
-## 6. 与 `capabilities` 的关系
-
-- **`method` 必须在 `capabilities.control` 里声明**——工具是"给已有能力贴标签"，不是"凭空造能力"。
-  未声明 → 派发前就回 `not_supported`（不罚号、不冷却）。
-- 工具本身**不进** `capabilities.control` / `conversation`——它是一份独立清单，别把 tool 名当方法名写进能力里。
-- 插件没声明任何 conversation 能力 → core 不会把它纳入对话路由（当前 `route.candidates` 尚未按此过滤，见 §8 缺口 d）。
-
-## 7. 校验清单（新增/改工具时逐条过）
-
-1. `manifest --out` 里能看到 `tools[]`，且逐字段满足 §1 的硬约束（id / description / method / output / params）。
-2. `method` 在 `capabilities.control` 里，且
-   `echo '{"v":1,"id":"1","op":"invoke","method":"<m>","params":{}}' | x.exe call` 能跑通。
-3. 工具方法**只返回业务 JSON**，日志一律走 stderr 与 `<data>/logs/`（否则结果里会混进日志）。
-4. `enable_policy` 保持 `default_off`（除非有强理由且已在描述里说明风险）；`required` 不可关闭。
-5. `description` 与 `params` 里**没有** `sk-` / `ghp_` / `Bearer ` 之类凭据形状（会被准入测试判 FAIL）。
-6. `timeout_seconds` 与真实耗时匹配（生图 12~22s 这类必须显式给，别落回 30s）。
-7. 若方法会因"渠道不支持"失败，回 `not_supported`（`Rotatable=false`），**不要回 `not_found`**。
-
-## 8. 已知缺口（诚实清单）
+## 9. 已知缺口（诚实清单）
 
 | # | 缺口 | 影响 |
 |---|---|---|
-| a | `route.candidates` 不按 `HasConversation("chat.generate")` 过滤 | 给"仅工具插件"建了渠道实例后，请求可能被路由到它再失败（且 `not_found` 的 `Rotatable=true` 会劣化成冷却+换号） |
-| b | `output=file` / `stream` 已删（无实现） | 工具只能一次性返回 JSON/文本；流式需求走 `chat.generate` / `hook.stream` |
-| c | 无独立鉴权/独立 listener | `/tools/*` 只受 `hostCheck`（回环），远程 agent 需用户自带隧道（W3-69 定案：不做 `skill_token`） |
+| a | `route.candidates` 不按 `HasConversation("chat.generate")` 过滤 | 给"仅工具插件"建了渠道实例后，请求可能被路由到它再失败 |
+| b | 工具输出只支持一次性 JSON（stdout 单对象）；无流式输出 | 流式需求走 `chat.generate` / `hook.stream` |
+| c | 无独立鉴权/独立 listener | `/tools/*` 只受 `hostCheck`（回环），远程 agent 需用户自带隧道（W3-69 定案） |
 
-> 缺口 (a) 的正确姿势：插件若被误配成可对话渠道，**不要回 `not_found`**，要回 `not_supported`。
+---
+
+## 10. 决议与理由（W3-96）
+
+- **推翻 W3-67「工具只有 `method` 一种形态、不做 argv 执行面」**：实测/需求表明那让普通用户无法
+  直接用命令行调试插件的工具能力，且工具本就是 `args → stdout` 的一进一出，不应复用为流式设计的
+  `call` JSONL 形态。
+- **`tool --command <id> -- ...`**：保留「ww3 标准开关层」与「工具自定义参数层」的明确分层，
+  用 `--` 隔离，因此工具参数可与全局 `--config`/`--auth` 同名而无需改规则；
+  比「所有非标准命令都算工具」更易区分、版本兼容更简单。
+- **一个参数只一种语义**：取消 `--config "xxx"` / `--config @file` 双解释与 `@@` 转义；
+  文件就是独立的 `file` 参数（典型如 `config` + `config-file` 两个开关）。
+- **参数用 ww3 紧凑表而非 JSON Schema**：消费者只有 LLM/宿主/插件，JSON Schema 的
+  `string+format:file` 这类两级表达不优雅；改为 `{"type":"file"}`，`required` 内联在参数里。
+- **文件输入只走 multipart 上传**：agent 用 `curl -F 'params=...' -F 'name=@file'` 跨主机把文件传给
+  agent-hook，落盘后把本机路径转成 `--<参数名> <path>`；插件不知道 HTTP 细节。
+  HTTP 侧拒绝调用方直接给服务器本地路径；`$ww3_file_ref` 占位符删除。
+- **`output_files` 必须由插件显式输出**（不靠列目录）：单文件/目录输出都由插件列出产物，
+  agent-hook 只校验路径合法性与存在性后转下载链接。
+- **few-shot 自动生成**：agent-hook 识别全部文件参数并生成 multipart 调用示例，让 LLM 会用文件 API。
+- **spawn 归属**：agent-hook 负责参数转换与文件；core 提供通用内部命令通道（`/internal/tool-exec`），
+  只做「按 agent-hook 指令选号 + 注入上下文 + spawn 正确的插件 CLI」。

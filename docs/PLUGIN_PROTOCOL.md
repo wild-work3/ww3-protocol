@@ -520,20 +520,31 @@ result：
 对外 HTTP 映射（gateway，**已落地**）：`POST /v1/systemone {state,questions,model?,channel_id?,uid?}` → core IPC `systemone.decide`；`POST /v1/images/generations` 与 `POST /v1/images/edits`（multipart 与 JSON 两种形态；`image`/`image[]` 在 gateway 归一成契约的 `images[]`）→ core IPC `images.generate`。三个端点都是**非流式** JSON 应答，不走 chat 的流式管线（W3-13 #9 只约束对话数据面，本节能力非对话）；鉴权与三协议同为 API Key。
 错误体口径：`/v1/*` 一律 OpenAI 形状 `{"error":{message,type,code,scope?}}`（`type`/`code` 都填稳定 kind，`scope` 仅 ww3 内部错误带），**不得**把 core 管理面的 `{ok,error,kind,scope}` 直接透给外部客户端。
 
-### 5.9 插件工具（`manifest.tools[]`，W3-66 / W3-67）
+### 5.9 插件工具（`manifest.tools[]`，W3-96 取代 W3-66/W3-67）
 
-插件可声明若干「工具」——每条是**一个已存在的 `capabilities.control` 方法**加一层元数据
-（描述 / 参数 JSON Schema / 输出形态 / 超时 / 默认开关），由 gateway 统一渲染成 agent 可调用的
-`GET|POST /tools/<plugin_id>/<tool_id>`。
+插件可声明若干「工具」——每个工具是 manifest 里一条声明 + 插件自带的一条**普通 CLI 命令**：
 
-- **契约权威：`PLUGIN_TOOLS.md`**（字段表与硬校验、派发与安全边界、HTTP 面、状态码映射、样板、已知缺口）。
-- **只有一种执行形态**（W3-67）：`method` 指向一个控制面方法，core 按**控制面调用的同一路径**派发它。
-  早期 `exec.kind` 的四种形态（`rpc`/`cli`/`http`/`doc`）已删除，`exec` 子对象不再存在。
-  理由：`cli` 绕开并发信号量与 errkind 分类、`http` 从未实现、`doc` 不是执行形态。
-- **tool 不绑定插件分类**：任何插件都能声明；「只有工具、没有对话」的插件声明 `tools`
-  而不声明 `capabilities.conversation` 即可（样板见该文 §5.1）。它只需实现 `manifest` 与工具指向的那个方法。
-- 工具默认**关闭**（`default_enabled=false`），需用户人审开启；开关键是 `"<plugin_id>/<tool_id>"`（插件级，不掺渠道实例）。
-- 工具**不是**新的 RPC 层：它只给既有方法贴标签，不新增执行路径——并发配额、超时、errkind、trace 全部自动继承。
+```jsonc
+"tools": [{ "id": "parse-doc", "description": "解析文档并输出结果。",
+            "params": { "config-file": {"type":"file","required":true},
+                        "limit": {"type":"integer","default":20},
+                        "out": {"type":"output_file"} },
+            "timeout_seconds": 60, "enable_policy": "default_off" }]
+```
+
+- **契约权威：`PLUGIN_TOOLS.md`**（字段表与硬校验、HTTP 面、文件上传/下载、few-shot、台账、样板）。
+- **工具是普通 CLI（W3-96）**：`<plugin> tool [标准开关] --command <tool-id> -- <参数开关...>`，
+  **args 进、stdout 出一个 JSON、退出码结束**（`PLUGIN_CLI.md §2.3`）。不是 `capabilities.control`
+  方法的别名，也不走 JSONL `call` 流式协议；早期 W3-67 的 `method`/`exec.kind`/`output` 已删除。
+- `params` 是 ww3 专用**紧凑参数表**（不是 JSON Schema）：`参数名 -> {type, required?, default?,
+  description?, enum?}`；`type` 取 `string`/`integer`/`number`/`boolean`/`string[]`/`json`/
+  `file`/`file[]`/`output_file`/`output_dir`。一个参数只有一种语义（无 `@file` 双解释）。
+- **tool 不绑定插件分类**：任何插件都能声明；「只有工具、没有对话」的插件只需实现 `manifest`、
+  `tool` 命令与协议壳。工具不再要求也不需要声明 `capabilities.control` 方法。
+- 工具默认**关闭**（`enable_policy` 缺省 `default_off`），需用户人审开启；开关键是
+  `"<plugin_id>/<tool_id>"`（插件级）。
+- HTTP 面 `/tools/*` 归 agent-hook；宿主把 HTTP 请求转成插件 CLI 调用；文件输入走 multipart
+  上传落盘、输出由插件在 stdout JSON 的 `output_files` 显式列出。
 - `systemone.decide` / `images.generate` **不走**本机制（它们有自己的 `/v1/*` 端点，见 §5.8）。
 
 ---
