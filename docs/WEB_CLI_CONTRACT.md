@@ -41,7 +41,7 @@ CLI 模式**必须 spawn 自身子进程走真实 IPC**，不允许「CLI 专用
 
 | 层 | 内容 | 是否可自由发挥 |
 |---|---|---|
-| **契约层** | `call`/`manifest`/`ping`（必需）+ `systemone`/`images`（可选但命令必须存在） | ❌ 冻结 |
+| **契约层** | `call`/`manifest`/`ping`（必需）+ `tool`（声明 `tools[]` 时必需）+ `serve`（声明 UI/http_routes 时）+ `systemone`/`images`（声明了对应能力才必需） | ❌ 冻结 |
 | **外壳层** | 命令解析、开关、事件编码、退出码、数据目录、日志、凭据存储 | ❌ 冻结（照抄） |
 | **便利层** | `chat`/`conv-*`/`user`/`models`/… 以及渠道专属命令 | ✅ 允许差异，但命名与开关形状要一致 |
 
@@ -84,12 +84,14 @@ CLI 模式**必须 spawn 自身子进程走真实 IPC**，不允许「CLI 专用
 > 早期的 `stdio`（常连 JSONL RPC 循环）已删除（W3-65）：它只服务测试/调试，
 > 名字又与 core 自己的 `ipc` 形态撞车。需要连发多次就反复起 `call`。
 
-**② 契约可选（2）**——命令**必须存在**，不支持时回 `not_supported` + 退出码 2
+**② 契约可选（能力门控）**——是否必须有命令跟随 `manifest.capabilities.control`（W3-84）：
+声明了对应能力就必须提供命令；未声明时**不必提供**（提供了但不支持则回 `not_supported` + 退出码非 0）。
 
-| 命令 | 语义 |
-|---|---|
-| `images` | `images.generate`（参考图 `--ref` 可重复 0~N 张） |
-| `systemone` | `systemone.decide`（结构化决策） |
+| 命令 | 能力 | 语义 |
+|---|---|---|
+| `images` | `images.generate` | 参考图 `--ref` 可重复 0~N 张 |
+| `systemone` | `systemone.decide` | 结构化决策 |
+| `tool` | `tools[]` 非空 | 普通 CLI 一进一出（W3-96，`PLUGIN_CLI.md §2.3`）：`tool --command <id> -- <args>` |
 
 **③ 通用便利（8~10）**——所有渠道 CLI 都应有，形状固定
 
@@ -366,7 +368,7 @@ type Event struct {
 | 维度 | glm2cli（智谱清言） | chatgpt-cli（ChatGPT） |
 |---|---|---|
 | **命令数** | 23 | 24 |
-| 契约 3 + 可选 2 | ✅ 全有（`systemone` 恒 not_supported） | ✅ 全有（同） |
+| 契约 3 + 可选 2 + tool | 有（`systemone` 已按 W3-84 移除，未声明该能力） | 有（同） |
 | 会话管理 | 7 个（含 `conv-read`） | 6 个（**无 `conv-read`**，上游无此概念） |
 | 渠道专属 | `agents` | `quota`、`verify` |
 | **`--proxy`** | ✅ 支持（W3-47 合并自 glm-ext：`glm.Opt.Proxy`，空则跟随 `HTTPS_PROXY`） | ✅ 支持 |
@@ -395,11 +397,11 @@ type Event struct {
 
 - [ ] 契约实现就位（Go 可整目录复制参考实现，或 `go get github.com/wild-work3/ww3-protocol`；其它语言按文本契约自实现）
 - [ ] 入口只做「解析参数 + 交给契约外壳」，不含业务逻辑
-- [ ] 契约 3 命令（`call`/`manifest`/`ping`）+ `serve`（声明了 `ui` 时）+ 可选 2 命令（不支持时命令仍在，回 `not_supported` + 退出码 2）
+- [ ] 契约 3 命令（`call`/`manifest`/`ping`）+ `serve`（声明了 `ui`/`http_routes` 时）+ `tool`（声明了 `tools[]` 时）+ 能力门控可选命令（`images`/`systemone`，声明能力才必需，W3-84）
 - [ ] 7 个契约开关（`--proxy` 不支持就写进 `gaps`）
 - [ ] 9 种事件 + 单结构体 `omitempty` + `v:1`
 - [ ] 8 个退出码，`Retryable() = (4||5||6)`
-- [ ] `schema` 命令含 `abilities`/`gaps`/`quirks`
+- [ ] `schema` 命令含 `abilities`/`gaps`/`quirks`；`schema.commands[]` 与实际命令一致（含 `tool` 若声明了 `tools[]`；W3-84 已删占位命令）
 - [ ] 数据目录三契约子目录 `auths`/`logs`/`stats`（+ 自用的 `cache`/`flows` 等私有目录随意）
 - [ ] 日志落盘前递归遮蔽敏感键（零 token 落盘）
 - [ ] `ping` 枚举全部方法（glm 18 个 / chatgpt 20 个，全 ✓）

@@ -363,8 +363,10 @@ case "call":
 行内周期），**围栏代码块内不计**，宁可漏报不可误杀；协议侧只盯 `reasoning.delta`
 （可配 `watch: text|both`），命中即返回 `reasoning_loop` 错误，其余事件原样透传。
 - 新增 kind `reasoning_loop`（scope=model，**不可换号**——换号只会让同一死循环重跑）。
-- 同一个插件还声明了 `ui.main = [{id:"agent",title:"工具管理"}]`（W3-79 改名；页面内标题仍为「插件工具管理」）与一个工具
-  `check-text`（→ `guard.check`），演示「hook 插件也能提供 UI 与 agent 工具」（W3-66/W3-68）。
+- 同一个插件还声明了 `ui.main = [{id:"agent",title:"工具管理"}]`（标签名；页面内标题仍为「插件工具管理」）、
+  `ui.settings = [{id:"agent-settings",title:"防癫与脱敏"}]` 与 `http_routes` `/tools`、`/tool_downloads`——它是**工具总线宿主**
+  （`/tools/*` 全部路由与面板；W3-95/W3-96），**自身不声明 `tools[]`**（原 `check-text`/`guard.check` 已删）。
+  工具是各插件声明的普通 CLI 命令（`PLUGIN_TOOLS.md`）。
 
 验证脚本与回归：
 

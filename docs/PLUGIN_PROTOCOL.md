@@ -539,8 +539,8 @@ result：
 - `params` 是 ww3 专用**紧凑参数表**（不是 JSON Schema）：`参数名 -> {type, required?, default?,
   description?, enum?}`；`type` 取 `string`/`integer`/`number`/`boolean`/`string[]`/`json`/
   `file`/`file[]`/`output_file`/`output_dir`。一个参数只有一种语义（无 `@file` 双解释）。
-- **tool 不绑定插件分类**：任何插件都能声明；「只有工具、没有对话」的插件只需实现 `manifest`、
-  `tool` 命令与协议壳。工具不再要求也不需要声明 `capabilities.control` 方法。
+- **tool 不绑定插件分类**：任何插件都能声明；「只有工具、没有对话」的插件仍需实现契约必需命令
+  `manifest`/`ping`/`call`（协议壳）与条件必需的 `tool`。工具不再要求也不需要声明 `capabilities.control` 方法。
 - 工具默认**关闭**（`enable_policy` 缺省 `default_off`），需用户人审开启；开关键是
   `"<plugin_id>/<tool_id>"`（插件级）。
 - HTTP 面 `/tools/*` 归 agent-hook；宿主把 HTTP 请求转成插件 CLI 调用；文件输入走 multipart

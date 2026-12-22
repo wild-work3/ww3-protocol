@@ -19,6 +19,7 @@
 | [`docs/IPC_CHAT.md`](docs/IPC_CHAT.md) | 归一化对话流式契约（`chat.generate` 请求/事件/错误/用量） |
 | [`docs/PLUGIN_CLI.md`](docs/PLUGIN_CLI.md) | 插件 CLI 契约（命令、开关、数据目录、凭据格式、统计） |
 | [`docs/HOOK_PROTOCOL.md`](docs/HOOK_PROTOCOL.md) | 拦截器插件契约（`hook.stream` 双向流、帧、失败策略） |
+| [`docs/PLUGIN_TOOLS.md`](docs/PLUGIN_TOOLS.md) | 插件工具总线契约（`tool` 命令、紧凑参数表、`/tools/*` 文件上传下载、few-shot） |
 | [`docs/WEB_CLI_CONTRACT.md`](docs/WEB_CLI_CONTRACT.md) | 网页 AI 逆向渠道的命令界面契约（退出码、事件、`schema` 命令） |
 | [`docs/AUTH_FLOW.md`](docs/AUTH_FLOW.md) | 认证六范式（`device_poll` / `loopback_callback` / `cdp_capture` / `form` / `credential_import` / `none`） |
 
@@ -32,7 +33,7 @@ go get github.com/wild-work3/ww3-protocol
 import (
     "github.com/wild-work3/ww3-protocol/chat"     // 归一化对话类型与用量
     "github.com/wild-work3/ww3-protocol/jsonl"    // JSONL 帧
-    "github.com/wild-work3/ww3-protocol/plugin"   // 插件两形态底座（call / stdio）
+    "github.com/wild-work3/ww3-protocol/plugin"   // 插件运行形态底座（仅 call；stdio 已删 W3-65）
     "github.com/wild-work3/ww3-protocol/rpc"      // JSONL RPC 客户端/服务端
     "github.com/wild-work3/ww3-protocol/meta"     // manifest / 模型 / 资源结构
     "github.com/wild-work3/ww3-protocol/cli"      // 命令式 CLI 外壳 + 日志 + 脱敏

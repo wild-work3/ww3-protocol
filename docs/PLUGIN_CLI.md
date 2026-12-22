@@ -82,8 +82,8 @@
 
 ## 2.1 标准可选能力命令（W3-30）
 
-除 §2 的三个必需命令（`call` / `manifest` / `ping`；`serve` 仅当声明了 `ui` 时必需），
-契约还固定两个**可选能力命令**。它们与 RPC 方法一一对应（参数/结果
+除 §2 的三个必需命令（`call` / `manifest` / `ping`；`serve` 仅当声明了 `ui`/`http_routes` 时必需，
+`tool` 仅当声明了 `tools[]` 时必需），契约还固定两个**可选能力命令**。它们与 RPC 方法一一对应（参数/结果
 形状见 `PLUGIN_PROTOCOL.md §5.8`），**命令名、开关名、背后的方法名一律不得改**；
 
 **命令的存在性由 manifest 能力声明决定（W3-84）**：只有 `manifest.capabilities.control`
@@ -180,7 +180,7 @@ manifest 声明了 `tools[]` 的插件**必须**实现 `tool` 命令。它**不�
   `--base-url`/`--timeout`/`--trace`/`--help`/`--version`）与 `--command`；`--` 之后是该工具的
   自定义参数，**只由该工具的 `params` 约束**。因此工具参数可以合法地叫 `--config`/`--auth`/
   `--data`/`--timeout` 等（位于 `--` 之后），不与标准开关冲突。
-- 参数名即开关名（`--<参数名>`）。参数类型（`manifest.tools[].params.<名>.type`）到 CLI 的映射：
+- 参数名即开关名（`--<参数名>`，约束 `^[a-z][a-z0-9_-]*$`，允许下划线）。参数类型（`manifest.tools[].params.<名>.type`）到 CLI 的映射：
   `string`→`--x <v>`、`integer`/`number`→`--x <数字>`、`boolean`→`--x` / `--x=false`、
   `string[]`→同名重复（保序，不切逗号）、`json`→`--x '<json>'`、
   `file`→`--x <本地路径>`、`file[]`→`--x <路径>` 重复、
@@ -192,9 +192,10 @@ manifest 声明了 `tools[]` 的插件**必须**实现 `tool` 命令。它**不�
   的 8 值语义）。
 - 声明了 `output_file`/`output_dir` 的工具：成功时 stdout JSON **必须包含 `output_files`**
   （相对输出目录的路径数组，由插件显式列出，agent-hook 不靠列目录猜测）。
-- **`--help` 与 manifest 同源**：`exe tool --help` 列出全部工具（id + description）；
-  `exe tool --command <id> --help` 显示该工具的参数手册，由 `manifest.tools[].params` 渲染，
-  不得另写一份会漂移的帮助。
+- **`--help` 与 manifest 同源**：`exe tool --command <id> --help` 基于 `manifest.tools[].params` 渲染该工具的参数手册
+  （由 `meta.RenderToolHelp` 渲染，不得另写一份会漂移的帮助）；
+  `exe tool --help`（无 `--command`）显示 `tool` 命令自身的选项手册（各 `--command <id> --help` 汇总指南可放其说明里）；
+  `manifest.tools[]` 才是工具全集的权威清单。
 - 宿主（agent-hook）把 HTTP `POST /tools/<plugin>/<tool>` 的 `params` 转成本命令的 `--` 之后参数，
   并把 `account_required` 的账号/配置上下文（`--auth`/`--config`/`--proxy`）放在 `--` 之前。
   完整 HTTP↔CLI 映射、文件上传/下载与 few-shot 规则见 `PLUGIN_TOOLS.md`。
@@ -206,8 +207,8 @@ manifest 声明了 `tools[]` 的插件**必须**实现 `tool` 命令。它**不�
 |---|---|---|
 | `--data <dir>` | 除 `manifest` 外全部（§2） | 插件数据目录（`auths/`、`logs/`、`stats/` 的父目录）。**W3-58 起 core 给所有插件传同一个 `<安装根>/data`**（装配内共享，靠文件名前缀区分归属）；独立运行时仍可指向任意目录。缺省：`$WW3_DATA` → exe 所在目录。`manifest` 刻意**不认**它（传了应报未知开关并退 2）——否则插件在 exe 目录里拉出 `logs/` 污染安装树 |
 | `--auth <name>` | 需要凭据的命令 | 凭据文件名**不含 `.json`**，即读 `<data>/auths/<name>.json`。例：`--auth workbuddyai-wb-uid-001` |
-| `--config <json>` | `call` 之外的便利命令 | 渠道配置 JSON（`base_url`/`api_key`/`region`/`proxy`/`timeout`…）。`--config @file` 从文件读。让 CLI 脱离 core 也能调插件 |
-| `--proxy <url>` | 同上 | **备用上游通道**（不是“全局代理”）：只代表用户提供并启用了备用出口，**优先直连、连不上才用它重放**；学习结果由插件自己落盘缓存。语义见 `PLUGIN_PROTOCOL.md §5.2.1` |
+| `--config <json>` | `call` 之外的便利命令（**不含 `tool` 的 `--` 之后**） | 渠道配置 JSON（`base_url`/`api_key`/`region`/`proxy`/`timeout`…）。`--config @file` 从文件读（仅标准开关层；工具参数层无 `@file`）。让 CLI 脱离 core 也能调插件 |
+| `--proxy <url>` | 同上（`tool` 的 `--` 之前同样可传，由宿主注入） | **备用上游通道**（不是“全局代理”）：只代表用户提供并启用了备用出口，**优先直连、连不上才用它重放**；学习结果由插件自己落盘缓存。语义见 `PLUGIN_PROTOCOL.md §5.2.1` |
 | `--base-url <url>` | 同上 | 上游基址覆盖（联调 / 自建反代 / mock） |
 | `--timeout <sec>` | 同上 | 上游整体超时（流式用 idle 看门狗，此值只约束非流式请求） |
 | `--trace <level>` | 全部 | 调试级别 `off`/`on`/`verbose`（W3-87 三级化，取代旧的 `--trace` + `--debug` 两布尔）。任意位置可出现，自动传给子进程；见 §3.0.2 |
@@ -472,24 +473,25 @@ core 侧新增 `GET /core/stats/channels?days=N` = 各插件 `stats.get` 的合�
 
 ## 7. 开关适用矩阵（实测，随插件演进更新）
 
-| 开关 | call | ping | manifest | models | chat | login | status | accounts | credits/checkin | systemone | images | serve |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `--data` | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `--trace <off\|on\|verbose>` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `--help` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `--version` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `--listen` | — | — | — | — | — | — | — | — | — | — | — | ✅ |
-| `--out` | — | — | ✅ | — | — | — | — | — | — | — | — | — |
-| `--auth` | — (走 params) | — | — | — | ✅ | ✅ | — | — | — | ✅ | ✅ | — |
-| `--config` | — (走 params) | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
-| `--base-url` | — | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
-| `--proxy` | — | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
-| `--timeout` | — | — | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✅ | ✅ | — |
-| `--model` / `--prompt` / `--raw` | — | — | — | — | — | ✅ | — | — | — | ✅ | ✅ | — |
-| `--region` | — | — | — | ✓ | ✓ | ✓ | ✅ | ✅ | ✓ | ✓ | ✓ | — |
-| `--flow` / `--wait` | — | — | — | — | — | — | ✅/✅ | ✅/— | — | — | — | — |
-| `--state` / `--questions` | — | — | — | — | — | — | — | — | — | ✅ | — | — |
-| `--n` / `--size` / `--ratio` / `--ref`（可重复） / `--format` / `--out-dir` | — | — | — | — | — | — | — | — | — | — | ✅ | — |
+| 开关 | call | ping | manifest | models | chat | login | status | accounts | credits/checkin | systemone | images | serve | tool |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `--data` | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `--trace <off\|on\|verbose>` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `--help` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `--version` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `--listen` | — | — | — | — | — | — | — | — | — | — | — | ✅ | — |
+| `--out` | — | — | ✅ | — | — | — | — | — | — | — | — | — | — |
+| `--auth` | — (走 params) | — | — | — | ✅ | ✅ | — | — | — | ✅ | ✅ | — | ✅（`--` 之前） |
+| `--config` | — (走 params) | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅（`--` 之前） |
+| `--base-url` | — | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | — |
+| `--proxy` | — | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅（`--` 之前） |
+| `--timeout` | — | — | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✅ | ✅ | — | — |
+| `--model` / `--prompt` / `--raw` | — | — | — | — | — | ✅ | — | — | — | ✅ | ✅ | — | — |
+| `--region` | — | — | — | ✓ | ✓ | ✓ | ✅ | ✅ | ✓ | ✓ | ✓ | — | — |
+| `--flow` / `--wait` | — | — | — | — | — | — | ✅/✅ | ✅/— | — | — | — | — | — |
+| `--state` / `--questions` | — | — | — | — | — | — | — | — | — | ✅ | — | — | — |
+| `--n` / `--size` / `--ratio` / `--ref`（可重复） / `--format` / `--out-dir` | — | — | — | — | — | — | — | — | — | — | ✅ | — | — |
+| `--command <tool-id>` | — | — | — | — | — | — | — | — | — | — | — | — | ✅ |
 
 ✅ = §3/§2.1 契约开关；✓ = 插件自定义但推荐统一；— = 不适用（给了会报「flag provided but not defined」）。
 
@@ -585,8 +587,8 @@ core 侧新增 `GET /core/stats/channels?days=N` = 各插件 `stats.get` 的合�
     **未声明时不必提供命令**（提供但不工作也可，但必须 stderr 给 `not_supported`、退出码非 0、不落盘不写成功流水）；
     两种做法都需与 `x.exe manifest` 的 `capabilities.control` 自洽；
 11. `x.exe images --prompt test --ref ./a.png --ref ./b.png` 后，`<data>/logs/*.log` 里**只有张数/字节数/mime，没有 base64 正文**（参考图内容属于用户私有数据，W3-07）；且两个 `--ref` 都能到达插件（验证多值开关未被后者覆盖前者）。
-12. 声明了 `tools[]` 的插件：`x.exe tool --help` 列出工具；`x.exe tool --command <id> --help` 与
-    manifest `params` 一致；`x.exe tool --data <d> --command <id> -- <参数...>` 成功时 stdout 为单个 JSON、
-    退出码 0；失败退出码非 0；stdout 无日志混入。
+12. 声明了 `tools[]` 的插件：`x.exe tool --command <id> --help` 与 manifest `params` 一致（`meta.RenderToolHelp`）；
+    `x.exe tool --help` 给出 `tool` 命令自身的手册（rc=0）；`x.exe tool --data <d> --command <id> -- <参数...>`
+    成功时 stdout 为单个 JSON、退出码 0；失败退出码非 0（可附信封 `ok:false`）；stdout 无日志混入。
 13. 声明了 `file`/`file[]` 的工具：参数只接受文件路径（无 `@file` 双解释），HTTP 侧从 multipart 落盘得到；
     声明了 `output_file`/`output_dir` 的工具：stdout JSON 必须带 `output_files` 清单。

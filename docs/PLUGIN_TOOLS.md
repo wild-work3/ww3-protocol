@@ -47,7 +47,7 @@
 
 ### 1.1 参数 → 开关
 
-参数名即开关名（拼成 `--<参数名>`）；参数名约束 `^[a-z][a-z0-9-]*$`。
+参数名即开关名（拼成 `--<参数名>`）；参数名约束 `^[a-z][a-z0-9_-]*$`（允许下划线，给 `conversation_id` 这类既有字段名用）。
 
 | 参数 `type` | CLI 表达（`--` 之后） | 说明 |
 |---|---|---|
@@ -65,6 +65,8 @@
   JSON Schema 的 default 语义，缺省只能由调用方补）；没声明 `default` 则不传。
 - 必填参数缺失由插件按 manifest 报错（退出码非 0 + `bad_params`）；agent-hook 在 HTTP 侧也做前置校验。
 - `output_file` 与 `output_dir` 互斥且各至多一个，不能声明 `required`，调用方不得传值。
+- 所有参数也都接受 `--name=value` 等号写法（`boolean` 只有等号写法才表达 false：`--name=false`）。
+- `--` 之后只接受 `--<参数名>` 形式；未知参数 / 缺少值 / 缺必填 / 类型不符 → 参数错误。
 - 文件类参数没有 `default`；`enum` 只能用于 `string` / `string[]`。
 
 ### 1.2 stdout / stderr / 退出码
@@ -72,9 +74,11 @@
 - **stdout**：成功时输出**单个合法 JSON 对象**（可带统一信封，见 §5）；不得混入日志。
 - **stderr**：日志与诊断。
 - **退出码**：`0` 成功；非 0 失败（推荐复用 `WEB_CLI_CONTRACT.md §4.4` 的 8 值语义：
-  `2` 用法/参数错误、`3` 鉴权错误、`4`/`5`/`6` 可重试类）。`0` 但 stdout 不是 JSON 对象 → 视为契约错误。
+  `2` 用法/参数错误、`3` 鉴权错误、`4`/`5`/`6` 可重试类）。`0` 但 stdout 不是 JSON 数组/对象 → 视为契约错误（agent-hook 回 502 `bad_params`）。
 - 插件失败时也可以在 stdout 输出统一信封 `{"ok":false,"code":"<errkind>","error":"..."}`；
-  agent-hook 优先采用信封的 `code`（映射同 §4 状态码表），否则按退出码映射。
+  agent-hook 优先采用信封的 `code`（映射同 §4.4 状态码表），否则按退出码映射。
+- 退出码 → `code` 的默认映射（agent-hook 实测口径）：`2→bad_params`、`3→auth`、`4→client`、
+  `5→truncated`、`6→soft_rate`、`7→not_supported`、其他非 0 → `server`（HTTP 502）。
 
 ---
 
@@ -112,7 +116,7 @@
 | `params.<名>.type` | `string`/`integer`/`number`/`boolean`/`string[]`/`json`/`file`/`file[]`/`output_file`/`output_dir` 之一 | 拒绝该工具 |
 | `params.<名>.required` | 内联在参数声明里（**不用顶层 `required` 数组**）；`output_file`/`output_dir` 不能为 true | 拒绝该工具 |
 | `params.<名>.enum` | 仅 `string`/`string[]` | 拒绝该工具 |
-| `params.<名>.default` | 文件类参数不能有 | 拒绝该工具 |
+| `params.<名>.default` | 文件类参数不能有；`output_file`/`output_dir` 不能声明（它们不进参数表默认） | 拒绝该工具 |
 | `timeout_seconds` | 非负整数 | 拒绝该工具 |
 | `enable_policy` | `required` / `default_on` / `default_off`，缺省 `default_off` | 拒绝该工具 |
 | `output_file` / `output_dir` | 各至多一个，且不能同时声明 | 拒绝该工具 |
@@ -145,18 +149,19 @@ agent-hook：解析 JSON → 校验 output_files → 包装响应
    `required` 忽略关闭配置）→ 否则 `not_supported`（403，文案「请在面板里开启」）。
    **未启用的调用也要落台账**（审计对象是调用尝试）。
 4. 参数校验违反 `params` 表（未知参数、必填缺失、类型不符、文件参数缺附件）→ `bad_params`（400）
-5. `output_file`/`output_dir` 由 agent-hook 注入；调用方传了也忽略/拒绝
+5. `output_file`/`output_dir` 由 agent-hook 注入（调用方无需也无需传值；即便传了也被覆盖）
 6. 超时：`timeout_seconds` 优先，缺省 **30s**
 7. 调用 core 内部通道执行；**core 不理解工具参数/文件语义**，只负责选号、上下文注入与 spawn
 
 ### 3.2 账号与配置注入（`account_required: true`）
 
-- core 用与模型账号相同的选号规则（`channel_id` 可指定，只有一个可用渠道实例时可推断；
-  无渠道插件可从插件级凭据中选唯一一份，多份要求在工具参数里指定已登记 `uid`——见 §3.3）。
+- core 用与模型账号相同的选号规则（`channel_id` 可指定；只有一个启用渠道实例时可推断；
+  无渠道插件从插件级凭据 `core.plugin_auths` 中选唯一一份，多份时报 `bad_params`「请指定已保存的插件凭据 uid」）。
 - 选中的插件侧 UID 作为 `--auth <uid>`、该渠道实例的有效配置 JSON 作为 `--config <json>`、
   core 级备用通道作为 `--proxy <url>`（渠道自己显式配了 proxy 时不重复注入），
   全部放在 **`--` 之前**（标准上下文开关）。
-- 调用方不得在工具参数里要求填写凭据/凭据正文；`uid` 与 `config` 不由工具参数表达。
+- 调用方不得在工具参数里要求填写凭据/凭据正文；`uid` 与 `config` 不由工具参数表达
+  （HTTP body / multipart 里可选 `channel_id` 指定渠道实例）。
 - 未声明 `account_required` 的工具不注入 `--auth`/`--config`。
 
 ### 3.3 安全边界
@@ -204,7 +209,7 @@ curl -sS -X POST http://127.0.0.1:7863/tools/foo/parse-doc \
 agent-hook 处理：
 1. 按 manifest 识别哪些参数是 `file` / `file[]`；
 2. 校验字段存在、数量、必填；
-3. 上传文件落盘到 `<data>/tool_files/<invocation_id>/in/<参数名>/<安全文件名>`（按参数分目录防同名覆盖）；
+3. 上传文件落盘到 `<data>/tool_files/<invocation_id>/in/<参数名>/<安全文件名>`（按参数分目录；同名再上传加序号前缀，不覆盖）；
 4. 把磁盘路径作为 `--<参数名> <路径>` 传给 CLI；
 5. 拒绝路径穿越、非法文件名、超限文件（请求体上限 40MiB）；
 6. 插件只看到本地路径，不需要知道调用方是 JSON 还是 multipart。
@@ -222,7 +227,8 @@ agent-hook 处理：
 - agent-hook 校验后转成下载清单（`{path,url,size}`，`url=/tool_downloads/<id>/out/<rel>`）：
   - 路径必须位于本次 invocation 的 `out` 目录内；拒绝绝对路径、`..`、符号链接；
   - 文件必须存在；重复路径报错；
-  - 声明了输出参数但 `output_files` 缺失/为空 → 视为契约错误（不按成功处理）；
+  - 声明了输出参数但 stdout 里 `output_files` 字段缺失 → 契约错误（502 `bad_params`，不按成功处理）；
+  声明了 `output_file` 时列表不能为空（「声明了 output_file 但 output_files 为空」）；`output_dir` 允许 `[]`；
   - 进程退出码非 0 → 不发布下载，清理输出目录；
   - 空目录输出允许 `output_files: []`（是否算成功由工具语义决定，但字段必须存在）。
 - 每个 invocation 独立目录，并发互不冲突；清理按保留期只删 mtime > 1 天的文件（`/api/tools/storage/clean`）。
@@ -242,12 +248,16 @@ agent-hook 处理：
 }
 ```
 
-- 插件 stdout 若已是统一信封 `{ok,code,data,output_files}`，agent-hook 原样采用；
-  若只是普通 JSON 对象，包成 `{ok:true, code:"ok", data:<原对象>}`。
+- 插件 stdout 若已是统一信封 `{"ok":bool,...}`，agent-hook 原样采用（`ok:true` 时）；
+  若只是普通 JSON 对象，包成 `{ok:true, code:"ok", data:<原对象>}`；
+  `ok:false` 的信封按 §4.4 映射成 HTTP 错误状态（`code` 优先于退出码）。
+- 退出码 0 但 stdout 不是 JSON 对象 → HTTP 502 `bad_params`（「工具 stdout 必须是单个 JSON 对象」）。
 - 错误体统一 `{"ok":false,"error":"…","code":"…"}`。
 - 状态码映射（`code` 为 errkind 词表）：`not_supported`→501；`bad_params`/`content_blocked`/`model_blocked`/
   `prompt_too_long`/`image_invalid`/`passthrough`→400；`session_dead`/`auth`→401；`soft_rate`/`queued`→429；
-  其余→502。退出码映射：`2`→400 `bad_params`、`3`→401 `auth`、`6`→429 `soft_rate`、其他非 0→502。
+  `idle_timeout`→504；其余→502。退出码映射：`2`→400 `bad_params`、`3`→401 `auth`、`4`→400 `client`、
+  `5`→502 `truncated`、`6`→429 `soft_rate`、`7`→501 `not_supported`、其他非 0→502 `server`。
+  执行超时（core 杀掉进程）→504 `idle_timeout`。
 - 鉴权：只受 `hostCheck`（默认仅回环）保护，不引入第三套令牌（W3-69）。
 
 ---
@@ -261,9 +271,10 @@ agent-hook 处理：
 - 有 `file` / `file[]`：生成 multipart `curl` 示例，固定 `-F 'params={...}'` 与
   `-F '<参数名>=@<本地文件路径>'`（`file[]` 重复同名字段）；
 - 有输出参数：示例说明里注明响应含 `output_files` 下载清单，并列出生成清单的字段名；
-- 详情同时透出 `file_inputs[]`、`file_outputs[]`（参数名列表）与 `request_example`/`curl_example`；
+- 详情同时透出 `file_inputs[]`、`file_outputs[]`（参数名列表）与 `invoke{method,path,content_type,body,examples[],output_files,cli}`
+  （`cli` 是可直接照抄的 `<plugin> tool --command ... -- ...` 片段；`body` 仅 JSON 示例有）；
 - 插件只在 manifest 声明文件参数能力，**不需要**知道 HTTP multipart 细节。
-- `request_passes` 注入模型工具定义时，`parameters` 由 `params` 转成等价的 JSON Schema
+- `request.prepare` 注入模型工具定义时，`parameters` 由 `params` 转成等价的 JSON Schema
   （文件输入按 `string` 本地路径暴露；`output_file`/`output_dir` 不出现在模型可见 Schema 中）。
 
 ---
@@ -277,10 +288,12 @@ agent-hook 处理：
 | `GET /api/tools/log?days=&limit=` | 调用台账汇总 + `recent[]` |
 | `GET /api/tools/storage`、`POST /api/tools/storage/clean` | 工具文件目录占用 / 一键清理（只删 mtime > 1 天） |
 
-- 列表项含 `command`（= 工具 id）与 `params`（参数表），便于面板展示调用方式。
+- 列表项即 `/tools/<plugin>/<tool>` 的 `ToolView` 视图（含 `tool_id`/`params`/`enabled`/`file_inputs`/`invoke`；
+  管理面 `GET /api/tools` 返回**全部**工具，`/tools` 只返回已启用）。
 - 调用台账 `<data>/stats/tool@<YYYYMMDD>.jsonl`（每行 fsync）：每次 `POST`（含失败、含未启用）
-  落一条；**原样记录 params/result**（不脱敏；文件内容不落盘）；字段含 `ts/plugin_id/tool_id/ok/code/
-  err_kind/message/params/result/output_files/time_ms/duration_ms/source`。
+  落一条；**原样记录 params/result**（不脱敏；文件内容不落盘）；字段含 `ts/plugin_id/tool_id/command/ok/code/
+  err_kind/message/params/result/output_files/stderr/time_ms/duration_ms/source`（`command` = 工具 id；
+  `time_ms` 为 HTTP 层耗时、`duration_ms` 为插件进程耗时）。
 
 ---
 
@@ -305,15 +318,20 @@ agent-hook 处理：
 
 ### 7.2 拦截器插件带工具
 
+假设某个拦截器插件同时带工具：
+
 ```jsonc
-{ "id": "agent",
-  "capabilities": {"control": ["guard.check"], "conversation": ["hook.stream"]},
+{ "id": "my-hook",
+  "capabilities": {"conversation": ["hook.stream"]},
   "tools": [{"id": "backtest", "description": "用历史日志回放一遍死循环判定。",
              "params": {"file": {"type": "file", "required": true}},
              "enable_policy": "default_off"}]}
 ```
 
-调用：`agent-hook.exe tool --data <data> --command backtest -- --file ./log.txt`。
+调用：`my-hook.exe tool --data <data> --command backtest -- --file ./log.txt`。
+
+> 注：官方 `agent-hook`（`manifest.id = agent`）目前**不声明 `tools[]`**——它只是工具总线宿主
+> （`/tools/*` 路由与面板），所以 `agent-hook.exe tool` 是未知命令（退 2），属预期。
 
 ### 7.3 文件工具（上传 + 输出清单）
 
@@ -348,7 +366,8 @@ stdout：`{"ok":true,"code":"ok","data":{…},"output_files":["result"]}`。
 7. 声明了 `file`/`file[]` 的参数没有 `default`、没有 `@file` 双解释；插件只从收到的路径读文件。
 8. 声明了 `output_file`/`output_dir` 的工具：stdout 必须提供 `output_files`（相对 `<out>` 的路径），
    且只在成功时列出的文件真实存在。
-9. 若方法会因“渠道不支持”失败，回 `not_supported`（不冷却不换号），不要回 `not_found`。
+9. 工具运行时不可用（需账号而缺凭据、上游不支持等）回 `not_supported`（退出码 7 或信封 `code:"not_supported"`），
+   不要回 `not_found`（`not_found` 留给宿主层的「插件/工具/开关找不到」）。
 
 ---
 
